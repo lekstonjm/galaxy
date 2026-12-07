@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#000000">
+  <meta name="description" content="Fronde — pilotez un module spatial à travers un champ de planétoïdes en économisant le carburant grâce à l'effet de fronde.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="Fronde">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <title>Fronde</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none; }
+    body { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    #screen { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; }
+    #screen.nogl { filter: sepia(1) hue-rotate(70deg) saturate(4) brightness(0.9) contrast(1.2); }
+    noscript { color: #5f5; font: 16px monospace; position: fixed; inset: 0; display: grid; place-items: center; }
+  </style>
+</head>
+<body>
+  <canvas id="screen"></canvas>
+  <noscript>Fronde a besoin de JavaScript.</noscript>
+  <script type="module" src="src/main.js"></script>
+</body>
+</html>

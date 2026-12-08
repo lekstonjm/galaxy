@@ -91,6 +91,7 @@ export class Planner {
     }
     if (what === 'all') this.follow = -1;
     const s = Math.min(lay.map.w * 0.92 / (box[2] - box[0]), (lay.map.h - 50 * V.U) * 0.92 / (box[3] - box[1]));
+    if (what === 'all') this.allScale = s;
     this.camTarget = { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, s };
     if (instant) Object.assign(this.cam, this.camTarget);
   }
@@ -344,6 +345,8 @@ export class Planner {
 
     const nodes = pendingNodes(g.plan).sort((a, b) => a.t - b.t);
     const n = this.sel;
+    // slider sensitivity follows the map zoom: zoom in for fine adjustments
+    const zf = clamp((this.allScale || this.cam.s) / this.cam.s, 0.005, 1.5);
     const rowH = 24 * U;
     // node selector
     button('◄', x, y, rowH * 1.3, rowH, () => this.selectRel(-1), { size: 11 });
@@ -352,16 +355,17 @@ export class Planner {
     y += rowH + 22 * U;
     if (n) {
       const tmax = this.timelineMax();
-      jog('HEURE', `T+${fmtT(n.t)}.${Math.floor((n.t % 1) * 10)}`, x, y, w, rowH, n.t / tmax,
-        (d) => this.edit((q) => { q.t = clamp(Math.round((q.t + d) * 10) / 10, this.tMin, tmax); this.tau = q.t; }), 0.08, 0.5);
+      if (zf < 0.9) text(`REGLAGE FIN ×${(1 / zf).toFixed(0)} (ZOOM)`, x + w / 2, y - 6 * U, 8, 'center', 0.6);
+      jog('HEURE', `T+${fmtT(n.t)}.${String(Math.floor((n.t % 1) * 100)).padStart(2, '0')}`, x, y, w, rowH, n.t / tmax,
+        (d) => this.edit((q) => { q.t = clamp(Math.round((q.t + d) * 1000) / 1000, this.tMin, tmax); this.tau = q.t; }), 0.08 * zf, 0.5 * zf);
       y += rowH + 22 * U;
-      jog('ΔV', `${n.dv.toFixed(1)}  ${(n.dv / THRUST_ACC).toFixed(1)}S`, x, y, w, rowH, n.dv / g.fuel,
-        (d) => this.edit((q) => { q.dv = clamp(Math.round((q.dv + d) * 10) / 10, Math.max(0, q.dvDone || 0), g.fuel); }), 0.12, 1);
+      jog('ΔV', `${n.dv.toFixed(zf < 0.3 ? 2 : 1)}  ${(n.dv / THRUST_ACC).toFixed(2)}S`, x, y, w, rowH, n.dv / g.fuel,
+        (d) => this.edit((q) => { q.dv = clamp(Math.round((q.dv + d) * 1000) / 1000, Math.max(0, q.dvDone || 0), g.fuel); }), 0.12 * zf, 1 * zf);
       y += rowH + 22 * U;
-      const deg = Math.round(n.angle / DEG);
+      const deg = (n.angle / DEG).toFixed(zf < 0.3 ? 2 : zf < 0.9 ? 1 : 0);
       const ref = n.frame === 'prograde' ? 'PROGRADE' : 'VERTICALE';
-      jog(`ANGLE / ${ref}`, `${deg > 0 ? '+' : ''}${deg}°`, x, y, w, rowH, (n.angle + Math.PI) / TAU,
-        (d) => this.edit((q) => { let a = q.angle + d * DEG; a = ((a + Math.PI) % TAU + TAU) % TAU - Math.PI; q.angle = Math.round(a / DEG) * DEG; }), 0.6, 5);
+      jog(`ANGLE / ${ref}`, `${+deg > 0 ? '+' : ''}${deg}°`, x, y, w, rowH, (n.angle + Math.PI) / TAU,
+        (d) => this.edit((q) => { let a = q.angle + d * DEG; a = ((a + Math.PI) % TAU + TAU) % TAU - Math.PI; q.angle = Math.round(a / DEG * 100) / 100 * DEG; }), 0.6 * zf, 5 * zf);
       y += rowH + 6 * U;
       const qb = (w - 18 * U) / 4;
       [[0, '0°'], [-90, '-90°'], [90, '+90°'], [180, '180°']].forEach(([a, l], i) =>

@@ -52,6 +52,14 @@ resize();
 const surface = crt ? glCanvas : scene;
 attachUI(surface);
 ui.onAnyDown = () => sfx.unlock();
+// touches are mapped through the same barrel distortion as the CRT shader, so what you see is what you hit
+ui.mapPoint = (x, y) => {
+  const amt = crt ? [1, 0.55, 0][S.fx] : 0;
+  if (!amt) return [x, y];
+  const cx = x / V.W * 2 - 1, cy = y / V.H * 2 - 1, r2 = cx * cx + cy * cy;
+  const k = 1 + amt * (0.035 * r2 + 0.02 * r2 * r2);
+  return [(cx * k + 1) / 2 * V.W, (cy * k + 1) / 2 * V.H];
+};
 
 // ---------------------------------------------------------------- state
 let state = 'title';
@@ -96,7 +104,7 @@ function startLevel(li) {
 function openPlanner(inFlight) {
   planner = new Planner(game, {
     inFlight,
-    onAutoChange: (v) => { S.autoPilot = v; persist(); if (v) { game.autoThr = input.throttle = 0; } },
+    onAutoChange: (v) => { S.autoPilot = v; persist(); game.autoThr = 0; },
     onLaunch: (pred) => {
       game.planPred = pred;
       planner = null;
@@ -130,8 +138,6 @@ function abortButton(x, y, w, h, size = 11) {
 function disengageAuto(msg, toLanding = false) {
   const g = game;
   g.auto = false;
-  // hand over with the engine off, unless the pilot just grabbed the throttle
-  if (Math.abs(input.throttle - g.autoThr) < 1e-6) input.throttle = 0;
   g.autoThr = 0;
   if (toLanding) { g.sas = 'retro'; sfx.chatter(0.5); } else sfx.denied();
   toast(msg, 3);
@@ -139,7 +145,7 @@ function disengageAuto(msg, toLanding = false) {
 function engageAuto() {
   const g = game;
   if (!currentNode(g)) { toast('AUCUNE MANOEUVRE A EXECUTER'); sfx.denied(); return; }
-  g.auto = true; g.autoThr = input.throttle = 0; g.sas = 'plan';
+  g.auto = true; g.autoThr = 0; g.sas = 'plan';
   toast('PILOTE AUTO ENGAGE');
 }
 
@@ -210,11 +216,12 @@ function updateFlight(dt) {
   input.update(dt);
   // autopilot: flies the planned burns exactly; any manual input hands control back
   if (g.auto) {
-    if (Math.abs(input.turn) > 0.02 || Math.abs(input.throttle - g.autoThr) > 1e-6) disengageAuto('PILOTE AUTO DESENGAGE');
+    if (Math.abs(input.turn) > 0.02 || input.throttle > 0) disengageAuto('PILOTE AUTO DESENGAGE');
     else if (!currentNode(g)) disengageAuto(g.plan.length ? "PLAN EXECUTE — A VOUS POUR L'ALUNISSAGE" : 'PILOTE AUTO: AUCUN PLAN', true);
     else g.sas = 'plan';
   }
   let throttle = g.result ? 0 : input.throttle;
+  if (g.cutUntilRelease) { if (input.throttle === 0) g.cutUntilRelease = false; else throttle = 0; }
   if (g.fuel - g.used <= 0.001) throttle = 0;
   if (throttle > 0 && g.warp > 1 && !g.auto) g.warp = 1;
   const st = w.states(g.t, g.st);
@@ -284,7 +291,7 @@ function updateFlight(dt) {
       if (cur.dvDone >= cur.dv - (S.autoCut || g.auto ? 0.01 : 0.3)) {
         cur.status = 'done'; sfx.nodeDone();
         if (g.auto) toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} EXECUTEE`);
-        else if (S.autoCut) { throttle = 0; input.throttle = 0; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
+        else if (S.autoCut) { throttle = 0; g.cutUntilRelease = true; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
         else toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPEZ LES GAZ`);
       }
     }
@@ -292,7 +299,7 @@ function updateFlight(dt) {
     if (c && !g.result) { if (onContact(c)) break; }
     if (!g.result && w.isLost(s)) { endLevel(false, 'PERDU DANS LE VIDE'); break; }
   }
-  if (g.auto) { throttle = autoBurned ? 1 : 0; g.autoThr = input.throttle = throttle; }
+  if (g.auto) { throttle = autoBurned ? 1 : 0; g.autoThr = throttle; }
   // landed on the target, engine off -> mission complete
   if (!g.result && s.landed === w.target && throttle === 0) {
     g.landTimer += dt;
@@ -576,23 +583,26 @@ function drawHUD(time, near, st) {
 function drawControls(time) {
   const g = game, { W, H, U } = V;
   const m = 14 * U;
-  // throttle (gaz): vertical slider on the right, keeps its position
-  const tw = 46 * U, th = Math.min(H * 0.5, 210 * U), tx = W - m - tw, ty = H - m - th;
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(tx, ty, tw, th);
-  ctx.globalAlpha = 0.35;
-  for (const f of [0.25, 0.5, 0.75]) { ctx.beginPath(); ctx.moveTo(tx, ty + th * (1 - f)); ctx.lineTo(tx + tw * 0.3, ty + th * (1 - f)); ctx.stroke(); }
-  ctx.globalAlpha = 0.7;
-  const thr = input.throttle;
-  ctx.fillRect(tx + 4, ty + th * (1 - thr) + 2, tw - 8, Math.max(0, th * thr - 4));
-  ctx.globalAlpha = 1;
-  ctx.beginPath(); ctx.moveTo(tx - 6 * U, ty + th * (1 - thr)); ctx.lineTo(tx + tw + 6 * U, ty + th * (1 - thr)); ctx.stroke();
-  text('GAZ', tx + tw / 2, ty - 22 * U, 9, 'center', 0.7);
-  text(`${Math.round(thr * 100)}%`, tx + tw / 2, ty - 8 * U, 11, 'center');
+  // throttle (gaz): one big hold-to-thrust button — pressed = full thrust, released = engine off
+  const R = Math.min(52 * U, H * 0.16), cx = W - m - R, cy = H - m - R;
+  const on = g.throttle > 0;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
+  ctx.globalAlpha = 0.4; ctx.beginPath(); ctx.arc(cx, cy, R - 6 * U, 0, TAU); ctx.stroke(); ctx.globalAlpha = 1;
+  if (on) { ctx.globalAlpha = 0.25 + 0.1 * Math.sin(time * 40); ctx.beginPath(); ctx.arc(cx, cy, R - 6 * U, 0, TAU); ctx.fill(); ctx.globalAlpha = 1; }
+  // flame glyph
+  ctx.beginPath();
+  ctx.moveTo(cx - R * 0.28, cy - R * 0.25); ctx.lineTo(cx + R * 0.28, cy - R * 0.25);
+  ctx.moveTo(cx - R * 0.2, cy - R * 0.25); ctx.lineTo(cx, cy + R * (on ? 0.45 : 0.25)); ctx.lineTo(cx + R * 0.2, cy - R * 0.25);
+  ctx.stroke();
+  text(g.auto ? 'GAZ (AUTO)' : 'GAZ', cx, cy - R - 8 * U, 9, 'center', 0.7);
+  text(on ? 'POUSSEE' : 'MAINTENIR', cx, cy + R * 0.72, 8, 'center', on ? 1 : 0.5);
   if (S.control !== 'tilt') {
-    const setT = (p) => { input.throttle = clamp(1 - (p.y - ty) / th, 0, 1); if (input.throttle < 0.04) input.throttle = 0; };
-    widget({ x: tx - 14 * U, y: ty - 6 * U, w: tw + 28 * U, h: th + 12 * U, down: setT, move: setT });
-    button('0', tx - 40 * U, H - m - 34 * U, 32 * U, 34 * U, () => { input.throttle = 0; }, { size: 12 });
+    widget({
+      x: cx - R - 10 * U, y: cy - R - 10 * U, w: 2 * R + 20 * U, h: 2 * R + 20 * U,
+      down: () => { input.touchHold = true; },
+      up: () => { input.touchHold = false; },
+    });
   }
 
   // attitude (assiette): spring-back stick + hold modes
@@ -689,7 +699,7 @@ function drawSettings(time) {
     ['COMMANDES', tilt ? 'INCLINAISON' : 'TACTILE', () => { S.control = tilt ? 'touch' : 'tilt'; if (!tilt) input.enableTilt(); }],
     ...(tilt ? [
       ['SENSIBILITE', ['DOUCE', 'NORMALE', 'VIVE'][S.sensitivity], () => { S.sensitivity = (S.sensitivity + 1) % 3; }],
-      ['INVERSER GAZ', S.invertThrust ? 'OUI' : 'NON', () => { S.invertThrust = !S.invertThrust; }],
+      ['INVERSER POUSSEE', S.invertThrust ? 'OUI' : 'NON', () => { S.invertThrust = !S.invertThrust; }],
       ['INVERSER ROTATION', S.invertTurn ? 'OUI' : 'NON', () => { S.invertTurn = !S.invertTurn; }],
     ] : []),
     ['COUPURE AUTO EN FIN DE MANOEUVRE', S.autoCut ? 'OUI' : 'NON', () => { S.autoCut = !S.autoCut; }],
@@ -705,7 +715,7 @@ function drawSettings(time) {
   });
   const bh = 32 * U;
   button('RETOUR', W / 2 - 70 * U, H - bh - 16 * U, 140 * U, bh, () => { state = settingsBack; });
-  text('CLAVIER: ↑↓ GAZ  MAJ 100%  X COUPER  ←→ ASSIETTE  1-5 MODES  T TEMPS  V VUE  M PLAN', W / 2, H - bh - 28 * U, 8, 'center', 0.5);
+  text('CLAVIER: ↑ OU ESPACE (MAINTENIR) GAZ  ←→ ASSIETTE  1-5 MODES  T TEMPS  V VUE  M PLAN', W / 2, H - bh - 28 * U, 8, 'center', 0.5);
 }
 
 function drawBrief(time) {

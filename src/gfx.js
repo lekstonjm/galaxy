@@ -11,14 +11,18 @@ export const fmtT = (t) => { const s = Math.max(0, Math.floor(t)); return `${Str
 // ------------------------------------------------------------------ pointer UI
 // Widgets are re-registered every frame: { x, y, w, h, down(p), move(p), up(p) }.
 // A pointer that goes down on a widget is captured by it until released.
-export const ui = { widgets: [], caps: new Map(), background: null, wheel: null, onAnyDown: null };
+// mapPoint: optional (x, y) -> [x, y] transform from screen to scene coordinates (CRT distortion).
+export const ui = { widgets: [], caps: new Map(), background: null, wheel: null, onAnyDown: null, mapPoint: null };
 
 export function uiBeginFrame() { ui.widgets = []; ui.background = null; ui.wheel = null; }
 
 export function widget(w) { ui.widgets.push(w); return w; }
 
 export function attachUI(el) {
-  const pt = (e) => ({ x: e.clientX, y: e.clientY, id: e.pointerId });
+  const pt = (e) => {
+    const [x, y] = ui.mapPoint ? ui.mapPoint(e.clientX, e.clientY) : [e.clientX, e.clientY];
+    return { x, y, id: e.pointerId };
+  };
   el.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     ui.onAnyDown && ui.onAnyDown();
@@ -26,7 +30,8 @@ export function attachUI(el) {
     try { el.setPointerCapture(e.pointerId); } catch {}
     for (let i = ui.widgets.length - 1; i >= 0; i--) {
       const w = ui.widgets[i];
-      if (p.x >= w.x && p.x <= w.x + w.w && p.y >= w.y && p.y <= w.y + w.h) {
+      const pad = w.pad || 0;
+      if (p.x >= w.x - pad && p.x <= w.x + w.w + pad && p.y >= w.y - pad && p.y <= w.y + w.h + pad) {
         ui.caps.set(p.id, w); w.down && w.down(p); return;
       }
     }
@@ -36,7 +41,12 @@ export function attachUI(el) {
   const end = (e) => { const w = ui.caps.get(e.pointerId); ui.caps.delete(e.pointerId); if (w && w.up) w.up(pt(e)); };
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
-  el.addEventListener('wheel', (e) => { e.preventDefault(); ui.wheel && ui.wheel(e); }, { passive: false });
+  el.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    if (!ui.wheel) return;
+    const [x, y] = ui.mapPoint ? ui.mapPoint(e.clientX, e.clientY) : [e.clientX, e.clientY];
+    ui.wheel({ deltaY: e.deltaY, clientX: x, clientY: y });
+  }, { passive: false });
 }
 
 // ------------------------------------------------------------------ text & frames
@@ -79,7 +89,7 @@ export function button(label, x, y, w, h, onTap, opts = {}) {
     c.globalAlpha = 1;
   }
   if (label) text(label, x + w / 2, y + h / 2 + 1, size, 'center', alpha, 'middle');
-  widget({ x, y, w, h, down: () => { clickSound && clickSound(); onTap(); } });
+  widget({ x, y, w, h, pad: 6 * V.U, down: () => { clickSound && clickSound(); onTap(); } });
 }
 
 export function panel(x, y, w, h, alpha = 0.9) {

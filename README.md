@@ -26,6 +26,8 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
    - la trajectoire complète est prédite en pointillés (poussées en trait plein) avec les
      **frondes** (`FRONDE +4.2` : vitesse gagnée au passage d'un astre en mouvement), l'arrivée et
      le point de contact sur la cible (piste / hors piste / pente) ;
+   - les curseurs (heure, ΔV, angle) s'affinent avec le zoom de la carte : zoomez pour un réglage
+     fin (jusqu'au centième) ;
    - TOUT / ORIGINE / CIBLE recadrent la vue ; CIBLE zoome sur la cible à l'heure d'arrivée pour
      repérer les pistes. Glisser = déplacer, pincer / molette = zoomer ;
    - **site d'alunissage** : un drapeau sur la cible. SITE ► passe d'une piste à l'autre, toucher le
@@ -51,7 +53,7 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
 
 | Action | Tactile | Clavier |
 |---|---|---|
-| Gaz (reste en position) | glissière verticale à droite, bouton 0 = couper | ↑ / ↓, Maj = 100 %, X = couper |
+| Gaz (appui maintenu = poussée, relâché = moteur coupé) | gros bouton GAZ en bas à droite | ↑ ou Espace maintenu |
 | Assiette (rotation) | manche horizontal à gauche (revient au centre) | ← / → |
 | Maintien d'attitude | LIBRE · PRO · RETRO · VERT · PLAN | 1 à 5 |
 | Accélérer le temps ×1/×2/×4/×8 | bouton X1 (repasse à ×1 avant une manœuvre ou près du sol) | T |
@@ -73,14 +75,15 @@ solveur (`tools/solve.mjs`) + 5.
 Tout est dessiné en lignes vectorielles blanches dans un canvas 2D, puis passé dans un shader
 WebGL (`src/crt.js`) : persistance du phosphore, teinte verte P1, glow, bavure horizontale des
 lignes, barre de synchro verticale qui défile, lignes de balayage, grain épais, scintillement de
-rafraîchissement, bandes de glitch, distorsion en barillet et vignetage. Intensité réglable
+rafraîchissement, bandes de glitch, distorsion en barillet et vignetage. Les touchers sont
+recalculés à travers la même distorsion pour que les boutons répondent là où on les voit. Intensité réglable
 (FORT / LÉGER / AUCUN).
 
 ## Son
 
 Tout est synthétisé (WebAudio) et passe par un bus « magnétoscope usé » : son assourdi (passe-bas),
 pleurage et scintillement (wow & flutter), saturation de bande, souffle et décrochages aléatoires.
-En fond, un drone grave en triton : fondamentale en Mi grave, seconde voix (La♯) cinq octaves plus
+En fond, un drone grave en triton : fondamentale en Mi grave, seconde voix (La♯) trois octaves plus
 haut. Les changements d'écran jouent un son de bande mal calée, les écrans de mission un bavardage
 de terminal, les sélections et les curseurs des clics électroniques étouffés.
 

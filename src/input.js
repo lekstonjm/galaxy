@@ -1,5 +1,5 @@
 // Flight controls.
-//  - throttle (gaz): 0..1, keeps its position (on-screen vertical slider, ↑/↓ keys, Shift = 100 %, X = cut)
+//  - throttle (gaz): hold-to-thrust — full thrust while the button (or ↑ / Space) is held, off when released
 //  - attitude (assiette): rotation rate -1..1 (on-screen stick that springs back, ←/→ keys)
 //  - SAS hold modes are handled by the game; manual rotation overrides them while held.
 // Optional: phone tilt (forward = throttle, left/right = rotation), chosen in the settings.
@@ -12,6 +12,7 @@ export class Input {
     this.throttle = 0;
     this.turn = 0;
     this.touchTurn = 0;       // set by the on-screen stick
+    this.touchHold = false;   // on-screen thrust button held
     this.keys = new Set();
     this.hasTilt = false; this.tiltSeen = false;
     this.pitch = 0; this.roll = 0; this.pitch0 = 0; this.roll0 = 0;
@@ -19,7 +20,6 @@ export class Input {
       if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
       const k = e.key.toLowerCase();
       this.keys.add(k);
-      if (k === 'x') this.throttle = 0;
     });
     addEventListener('keyup', (e) => this.keys.delete(e.key.toLowerCase()));
     addEventListener('blur', () => this.keys.clear());
@@ -72,12 +72,11 @@ export class Input {
     let turn = this.touchTurn;
     if (k.has('arrowleft') || k.has('a') || k.has('q')) turn = -1;
     if (k.has('arrowright') || k.has('d')) turn = 1;
-    if (k.has('arrowup') || k.has('w') || k.has('z')) this.throttle = Math.min(1, this.throttle + dt * 1.2);
-    if (k.has('arrowdown') || k.has('s')) this.throttle = Math.max(0, this.throttle - dt * 1.2);
-    if (k.has('shift')) this.throttle = 1;
+    const hold = this.touchHold || k.has('arrowup') || k.has('w') || k.has('z') || k.has(' ');
+    this.throttle = hold ? 1 : 0;
     if (this.tiltMode && this.tiltSeen) {
       const { p, r } = this.tiltVector();
-      this.throttle = Math.max(0, (p - 0.15) / 0.85);
+      if (!hold) this.throttle = p > 0.35 ? 1 : 0;
       if (!turn) turn = Math.abs(r) < 0.12 ? 0 : Math.sign(r) * ((Math.abs(r) - 0.12) / 0.88) ** 2;
     }
     this.turn = Math.max(-1, Math.min(1, turn));

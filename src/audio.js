@@ -5,7 +5,7 @@
 
 const DRONE_ROOT = 41.2;                       // E1
 const TRITONE = Math.pow(2, 6 / 12);
-const DRONE_HIGH = DRONE_ROOT * 32 * TRITONE;  // A#6, five octaves + a tritone above
+const DRONE_HIGH = DRONE_ROOT * 8 * TRITONE;   // A#4, three octaves + a tritone above
 
 export class Sfx {
   constructor() { this.ctx = null; this.muted = false; this.lastTick = 0; }

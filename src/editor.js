@@ -340,6 +340,6 @@ export class Planner {
       // portrait: side by side already fine
     }
     button(this.inFlight ? 'REPRENDRE ▶' : 'LANCER ▶', x, by, w * 0.64, bh, () => this.onLaunch(this.pred), { size: 13 });
-    button('MENU', x + w * 0.68, by, w * 0.32, bh, () => this.onMenu(), { size: 10 });
+    button(this.inFlight ? 'RETOUR' : 'ANNULER', x + w * 0.68, by, w * 0.32, bh, () => this.onMenu(), { size: 10 });
   }
 }

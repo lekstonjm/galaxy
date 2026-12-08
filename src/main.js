@@ -6,7 +6,7 @@ import { Sfx } from './audio.js';
 import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft } from './plan.js';
 import { Planner } from './editor.js';
 import {
-  V, TAU, clamp, lerp, fmtT, text, wrap, button, panel, widget, ui, uiBeginFrame, attachUI, setClickSound,
+  V, TAU, clamp, lerp, fmtT, text, wrap, button, panel, widget, ui, uiBeginFrame, attachUI, setClickSound, setTickSound,
   vecStar, makeCam, toScreen, drawShip, shipPx, drawSystem, drawPath, drawFlybys, drawPathEnd,
 } from './gfx.js';
 
@@ -32,7 +32,8 @@ if (!crt) { glCanvas.replaceWith(scene); scene.id = 'screen'; scene.classList.ad
 const input = new Input(S);
 const sfx = new Sfx();
 sfx.setMuted(!S.sound);
-setClickSound(() => sfx.beep(1200, 0.04));
+setClickSound(() => sfx.select());
+setTickSound(() => sfx.tick());
 
 let DPR = 1;
 function resize() {
@@ -101,13 +102,29 @@ function openPlanner(inFlight) {
       else state = 'play';
       fx.glitch = 0.4;
     },
-    onMenu: () => { planner = null; state = inFlight ? 'pause' : 'select'; },
+    onMenu: () => { if (inFlight) { planner = null; state = 'pause'; } else abortMission(); },
   });
   state = 'plan';
   sfx.engine(0);
 }
 
 let calibTimer = 0;
+let abortArmed = 0, selectMsg = null;
+function abortMission() {
+  sfx.engine(0);
+  planner = null;
+  state = 'select';
+  selectMsg = { msg: `MISSION ${game.li + 1} ANNULEE`, until: clock + 2.5 };
+  sfx.lose();
+}
+/** Two-step cancel button: first tap arms it, second tap (within 3 s) confirms. */
+function abortButton(x, y, w, h, size = 11) {
+  const armed = clock < abortArmed;
+  button(armed ? 'CONFIRMER ?' : 'ANNULER LA MISSION', x, y, w, h, () => {
+    if (clock < abortArmed) abortMission(); else { abortArmed = clock + 3; sfx.denied(); }
+  }, { size, active: armed, alpha: armed ? 0.8 + 0.2 * Math.sin(clock * 12) : 1 });
+}
+
 function pauseGame() { if (state === 'play') { state = 'pause'; sfx.engine(0); } }
 function cycleWarp() { const i = WARPS.indexOf(game.warp); game.warp = WARPS[(i + 1) % WARPS.length]; fx.glitch = Math.max(fx.glitch, 0.2); }
 function cycleCam() { const i = CAMS.findIndex((c) => c[0] === game.camMode); game.camMode = CAMS[(i + 1) % CAMS.length][0]; }
@@ -194,7 +211,7 @@ function updateFlight(dt) {
     const left = cur.t - g.t;
     if (cur.status === 'pending' && g.warp > 1 && left < 3 + g.warp * 0.8 && left > -1) { g.warp = 1; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} IMMINENTE`); }
     const sec = Math.ceil(left);
-    if (cur.status === 'pending' && sec <= 3 && sec >= 0 && sec !== g.lastBeep) { g.lastBeep = sec; sfx.beep(sec === 0 ? 1320 : 880, sec === 0 ? 0.25 : 0.08); }
+    if (cur.status === 'pending' && sec <= 3 && sec >= 0 && sec !== g.lastBeep) { g.lastBeep = sec; sfx.countdown(sec === 0); }
     if (cur.status === 'pending' && left < -12) { cur.status = 'missed'; toast('MANOEUVRE MANQUEE — REPLANIFIEZ (PLAN)', 3.5); fx.glitch = 0.3; }
     if (cur.status === 'active' && g.t > cur.t + cur.dv / THRUST_ACC + 20) cur.status = 'done';
   }
@@ -223,7 +240,7 @@ function updateFlight(dt) {
       cur.status = 'active';
       cur.dvDone = (cur.dvDone || 0) + dv;
       if (cur.dvDone >= cur.dv - (S.autoCut ? 0.01 : 0.3)) {
-        cur.status = 'done'; sfx.beep(1600, 0.12);
+        cur.status = 'done'; sfx.nodeDone();
         if (S.autoCut) { throttle = 0; input.throttle = 0; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
         else toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPEZ LES GAZ`);
       }
@@ -266,7 +283,8 @@ function onContact(c) {
   if (relV <= 7 && tilt < 0.42 && slope < 0.3) {
     w.placeLanded(s, c.k, c.th, g.t);
     s.heading = c.th;
-    if (relV > 1.5) { sfx.beep(140, 0.12, 'triangle', 0.3); fx.glitch = Math.max(fx.glitch, relV / 20); }
+    sfx.touchdown(relV > 3.5);
+    if (relV > 1.5) fx.glitch = Math.max(fx.glitch, relV / 20);
     if (c.k === w.target) toast(padAt(b, c.th) >= 0 ? 'CONTACT — SUR LA PISTE' : 'CONTACT', 2);
     return false;
   }
@@ -585,6 +603,7 @@ function drawSelect(time) {
   drawStarfield(time * 10, 0);
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
   text('SELECTION DE MISSION', W / 2, 34 * U, 16, 'center');
+  if (selectMsg && clock < selectMsg.until) text(selectMsg.msg, W / 2, H - 58 * U, 11, 'center', 0.6 + 0.4 * Math.sin(clock * 10));
   const n = LEVELS.length, cols = W > H ? 4 : 2, rows = Math.ceil(n / cols);
   const gap = 12 * U, top = 56 * U, bottom = 64 * U;
   const cw = Math.min(170 * U, (W - gap * (cols + 1)) / cols);
@@ -593,7 +612,7 @@ function drawSelect(time) {
   LEVELS.forEach((L, i) => {
     const x = x0 + (i % cols) * (cw + gap), y = top + Math.floor(i / cols) * (ch + gap);
     const open = unlocked(i), best = save.best[i];
-    button('', x, y, cw, ch, () => { if (open) startLevel(i); else { fx.glitch = 0.4; sfx.beep(110, 0.15, 'sawtooth'); } }, { alpha: open ? 1 : 0.35 });
+    button('', x, y, cw, ch, () => { if (open) startLevel(i); else { fx.glitch = 0.4; sfx.denied(); } }, { alpha: open ? 1 : 0.35 });
     text(String(i + 1).padStart(2, '0'), x + 10 * U, y + 22 * U, 18, 'left', open ? 1 : 0.35);
     text(L.name, x + 10 * U, y + 40 * U, 10, 'left', open ? 0.9 : 0.35);
     if (!open) text('VERROUILLE', x + 10 * U, y + ch - 12 * U, 9, 'left', 0.35);
@@ -658,7 +677,7 @@ function drawBrief(time) {
   ]) { text(l, x + 16 * U, yy, 9, 'left', 0.65); yy += 13 * U; }
   const bh = 34 * U, bw = (w - 48 * U) / 2;
   button('PLANIFIER ▶', x + 16 * U, y + h - bh - 14 * U, bw, bh, () => openPlanner(false), { size: 13 });
-  button('NIVEAUX', x + w - bw - 16 * U, y + h - bh - 14 * U, bw, bh, () => { state = 'select'; }, { size: 11 });
+  button('ANNULER', x + w - bw - 16 * U, y + h - bh - 14 * U, bw, bh, abortMission, { size: 11 });
 }
 
 function drawPause() {
@@ -669,14 +688,18 @@ function drawPause() {
     ['PLAN DE VOL', () => openPlanner(true)],
     ['RECOMMENCER', () => startLevel(game.li)],
     ['REGLAGES', () => { settingsBack = 'pause'; state = 'settings'; }],
-    ['NIVEAUX', () => { state = 'select'; sfx.engine(0); }],
+    [null, null],
   ];
   const w = Math.min(280 * U, W - 30 * U), bh = 32 * U, gap = 7 * U;
   const h = items.length * (bh + gap) + 48 * U;
   const x = (W - w) / 2, y = (H - h) / 2;
   panel(x, y, w, h);
   text('PAUSE', W / 2, y + 26 * U, 14, 'center');
-  items.forEach(([l, fn], i) => button(l, x + 16 * U, y + 40 * U + i * (bh + gap), w - 32 * U, bh, fn, { size: 11 }));
+  items.forEach(([l, fn], i) => {
+    const by = y + 40 * U + i * (bh + gap);
+    if (l) button(l, x + 16 * U, by, w - 32 * U, bh, fn, { size: 11 });
+    else abortButton(x + 16 * U, by, w - 32 * U, bh);
+  });
 }
 
 function drawEnd(time) {
@@ -703,16 +726,23 @@ function drawEnd(time) {
 }
 
 // ---------------------------------------------------------------- main loop
-let last = performance.now(), clock = 0;
+let last = performance.now(), clock = 0, prevState = state;
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now; clock += dt;
   uiBeginFrame();
   const { W, H, U } = V;
+  if (state !== prevState) {
+    if (!(prevState === 'play' && state === 'end')) sfx.transition();
+    fx.glitch = Math.max(fx.glitch, 0.45);
+    if (state === 'brief' || state === 'plan' || (state === 'end')) sfx.chatter(state === 'plan' ? 0.5 : 0.9);
+    sfx.ambience(state === 'play' || state === 'calib' ? 0.45 : state === 'plan' ? 0.75 : 1);
+    prevState = state;
+  }
 
   if (state === 'calib') {
     calibTimer -= dt;
-    if (calibTimer <= 0) { input.calibrate(); state = 'play'; fx.glitch = 0.35; sfx.beep(660, 0.08); }
+    if (calibTimer <= 0) { input.calibrate(); state = 'play'; fx.glitch = 0.35; sfx.select(); }
   }
   if (state === 'play') { updateFlight(dt); if (game.result && game.endTimer > 0) state = 'end'; }
   else if (state === 'end') updateFlight(dt);

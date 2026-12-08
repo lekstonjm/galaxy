@@ -49,6 +49,7 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
 | Vue AUTO / PROCHE / LARGE | bouton VUE | V |
 | Plan de vol en vol | bouton PLAN | M |
 | Pause / Recommencer | bouton II | Échap / R |
+| Annuler la mission | II → ANNULER LA MISSION (deux appuis), ou ANNULER dans le briefing / plan | |
 
 L'inclinaison du téléphone reste disponible dans RÉGLAGES (pencher en avant = gaz, incliner
 gauche/droite = rotation).
@@ -65,6 +66,14 @@ WebGL (`src/crt.js`) : persistance du phosphore, teinte verte P1, glow, bavure h
 lignes, barre de synchro verticale qui défile, lignes de balayage, grain épais, scintillement de
 rafraîchissement, bandes de glitch, distorsion en barillet et vignetage. Intensité réglable
 (FORT / LÉGER / AUCUN).
+
+## Son
+
+Tout est synthétisé (WebAudio) et passe par un bus « magnétoscope usé » : son assourdi (passe-bas),
+pleurage et scintillement (wow & flutter), saturation de bande, souffle et décrochages aléatoires.
+En fond, un drone grave en triton : fondamentale en Mi grave, seconde voix (La♯) cinq octaves plus
+haut. Les changements d'écran jouent un son de bande mal calée, les écrans de mission un bavardage
+de terminal, les sélections et les curseurs des clics électroniques étouffés.
 
 ## Code
 

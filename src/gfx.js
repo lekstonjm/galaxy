@@ -65,8 +65,9 @@ function chamfer(x, y, w, h) {
   c.lineTo(x + w - k, y + h); c.lineTo(x, y + h); c.lineTo(x, y + k); c.closePath();
 }
 
-let clickSound = null;
+let clickSound = null, tickSound = null;
 export function setClickSound(fn) { clickSound = fn; }
+export function setTickSound(fn) { tickSound = fn; }
 
 export function button(label, x, y, w, h, onTap, opts = {}) {
   const c = V.ctx;
@@ -113,7 +114,7 @@ export function jog(label, valueStr, x, y, w, h, frac, onDelta, perPx, step) {
   widget({
     x: tx, y, w: tw, h,
     down: (p) => { lastX = p.x; },
-    move: (p) => { const d = p.x - lastX; lastX = p.x; if (d) onDelta(d * perPx); },
+    move: (p) => { const d = p.x - lastX; lastX = p.x; if (d) { onDelta(d * perPx); tickSound && tickSound(); } },
   });
 }
 

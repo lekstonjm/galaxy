@@ -1,5 +1,5 @@
 // Offline-first service worker. Bump VERSION when shipping changes.
-const VERSION = 'fronde-v6';
+const VERSION = 'fronde-v7';
 const ASSETS = [
   './', './index.html', './manifest.webmanifest',
   './src/main.js', './src/physics.js', './src/levels.js', './src/input.js', './src/crt.js', './src/audio.js',

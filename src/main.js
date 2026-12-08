@@ -561,17 +561,25 @@ function drawHUD(time, near, st) {
   const m = 12 * U;
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff'; ctx.lineWidth = 1.4;
 
-  text(`NIV ${g.li + 1} ${g.L.name}`, m, m + 11 * U, 11);
-  text(`T+${fmtT(g.t)}${g.warp > 1 ? `  ▶▶ X${g.warp}` : ''}`, m, m + 26 * U, 10, 'left', 0.75);
+  // top-right buttons: when they don't leave room for the title and the gauge (portrait),
+  // they get their own row and everything else moves below
+  const bs = 32 * U, gap = 6 * U;
+  const rowW = bs * (1 + 1.6 + 1.9 + 1.2 + 1.5) + 4 * gap + (S.control === 'tilt' ? bs + gap : 0);
+  const narrow = W - m - rowW < W / 2 + Math.min(240 * U, W * 0.34) / 2 + gap;
+  const top = narrow ? m + bs + 8 * U : m;
 
-  // fuel gauge with par marker
-  const gw = Math.min(240 * U, W * 0.34), gx = W / 2 - gw / 2, gy = m, gh = 9 * U;
+  text(`NIV ${g.li + 1} ${g.L.name}`, m, top + 11 * U, 11);
+  text(`T+${fmtT(g.t)}${g.warp > 1 ? `  ▶▶ X${g.warp}` : ''}`, m, top + 26 * U, 10, 'left', 0.75);
+
+  // fuel gauge with par marker (on the right under the buttons in narrow layout)
+  const gw = narrow ? Math.min(200 * U, W * 0.42) : Math.min(240 * U, W * 0.34);
+  const gx = narrow ? W - m - gw : W / 2 - gw / 2, gy = top, gh = 9 * U;
   const left = Math.max(0, g.fuel - g.used);
   ctx.strokeRect(gx, gy, gw, gh);
   ctx.globalAlpha = 0.8; ctx.fillRect(gx + 2, gy + 2, Math.max(0, (gw - 4) * left / g.fuel), gh - 4); ctx.globalAlpha = 1;
   const parX = gx + gw * (1 - g.L.par / g.fuel);
   ctx.beginPath(); ctx.moveTo(parX, gy - 3 * U); ctx.lineTo(parX, gy + gh + 3 * U); ctx.stroke();
-  text(`ΔV ${g.used.toFixed(1)} / PAR ${g.L.par}`, W / 2, gy + gh + 12 * U, 9, 'center', g.used > g.L.par ? 0.55 + 0.4 * Math.sin(time * 8) : 0.85);
+  text(`ΔV ${g.used.toFixed(1)} / PAR ${g.L.par}`, gx + gw / 2, gy + gh + 12 * U, 9, 'center', g.used > g.L.par ? 0.55 + 0.4 * Math.sin(time * 8) : 0.85);
 
   // guidance for the next maneuver
   const n = currentNode(g);
@@ -585,17 +593,17 @@ function drawHUD(time, near, st) {
   } else if (g.auto && g.autoPhase === 'wait') gl = "PILOTE AUTO — APPROCHE, ALUNISSAGE AUTO A L'ARRIVEE";
   else if (g.auto && g.autoPhase === 'land') gl = `PILOTE AUTO — ALUNISSAGE SUR LE SITE  ALT ${Math.max(0, near.alt).toFixed(0)}`;
   else if (g.plan.length) gl = s.landed === w.target ? 'COUPEZ LES GAZ' : 'PLAN TERMINE — POSEZ-VOUS SUR LA CIBLE';
-  if (gl) text(gl, W / 2, gy + gh + 27 * U, 10, 'center', ga);
+  const glY = narrow ? top + 44 * U : gy + gh + 27 * U;
+  const glLines = gl ? wrap(gl, W - 2 * m, 10) : [];
+  glLines.forEach((l, i) => text(l, W / 2, glY + i * 13 * U, 10, 'center', ga));
   if (n && n.status === 'active') {
-    const bw = gw, by = gy + gh + 33 * U;
-    ctx.strokeRect(gx, by, bw, 5 * U);
-    ctx.fillRect(gx, by, bw * clamp((n.dvDone || 0) / n.dv, 0, 1), 5 * U);
+    const bw = narrow ? Math.min(240 * U, W - 2 * m) : gw, bx0 = W / 2 - bw / 2, by = glY + (glLines.length - 1) * 13 * U + 6 * U;
+    ctx.strokeRect(bx0, by, bw, 5 * U);
+    ctx.fillRect(bx0, by, bw * clamp((n.dvDone || 0) / n.dv, 0, 1), 5 * U);
   }
   if (g.toast && clock < g.toast.until) text(g.toast.msg, W / 2, H * 0.3, 12, 'center', 0.7 + 0.3 * Math.sin(time * 10));
   if (left <= 0) text('RESERVOIR VIDE', W / 2, H * 0.3 + 18 * U, 12, 'center', 0.6 + 0.4 * Math.sin(time * 10));
 
-  // top-right buttons
-  const bs = 32 * U, gap = 6 * U;
   let bx = W - m - bs;
   button('II', bx, m, bs, bs, pauseGame, { size: 12 }); bx -= bs * 1.6 + gap;
   button('PLAN', bx, m, bs * 1.6, bs, () => openPlanner(true), { size: 9 }); bx -= bs * 1.9 + gap;
@@ -614,7 +622,7 @@ function drawHUD(time, near, st) {
     const vr = near.vr, vt = near.vt;
     const speed = Math.hypot(vr, vt);
     const warn = (bad) => (bad ? 0.5 + 0.5 * Math.sin(time * 14) : 0.9);
-    const lx = m, ly = 60 * U, lh = 14 * U;
+    const lx = m, ly = (narrow ? top + 64 * U : 60 * U), lh = 14 * U;
     text(`${b.name}`, lx, ly, 10, 'left', 0.9);
     text(`ALT    ${Math.max(0, near.alt).toFixed(1)}`, lx, ly + lh, 10, 'left', 0.9);
     text(`V.VERT ${vr.toFixed(1)}`, lx, ly + 2 * lh, 10, 'left', warn(vr < -7 && near.alt < 30));
@@ -657,7 +665,7 @@ function drawControls(time) {
   }
 
   // attitude (assiette): spring-back stick + hold modes
-  const sw = Math.min(190 * U, W * 0.3), sh = 44 * U, sx = m, sy = H - m - sh;
+  const sw = Math.min(190 * U, Math.max(W * 0.3, W - 2 * m - 2 * R - 24 * U)), sh = 44 * U, sx = m, sy = H - m - sh;
   if (S.control !== 'tilt') {
     ctx.strokeRect(sx, sy, sw, sh);
     ctx.globalAlpha = 0.35;

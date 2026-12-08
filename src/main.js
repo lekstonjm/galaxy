@@ -1,13 +1,19 @@
-import { World, THRUST_ACC } from './physics.js';
+import { World, THRUST_ACC, TURN_RATE, GROUND_TILT, LEG_H, terrainSlope, padAt, wrapPi } from './physics.js';
 import { LEVELS } from './levels.js';
 import { Input } from './input.js';
 import { CRT } from './crt.js';
 import { Sfx } from './audio.js';
+import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft } from './plan.js';
+import { Planner } from './editor.js';
+import {
+  V, TAU, clamp, lerp, fmtT, text, wrap, button, panel, widget, ui, uiBeginFrame, attachUI, setClickSound,
+  vecStar, makeCam, toScreen, drawShip, shipPx, drawSystem, drawPath, drawFlybys, drawPathEnd,
+} from './gfx.js';
 
 // ---------------------------------------------------------------- persistence
-const SAVE_KEY = 'fronde.v1';
+const SAVE_KEY = 'fronde.v2';
 const save = (() => {
-  const def = { best: {}, settings: { sensitivity: 1, invertThrust: false, invertTurn: false, fx: 0, sound: true } };
+  const def = { best: {}, settings: { control: 'touch', autoCut: true, sensitivity: 1, invertThrust: false, invertTurn: false, fx: 0, sound: true } };
   try { const s = JSON.parse(localStorage.getItem(SAVE_KEY)); return { ...def, ...s, settings: { ...def.settings, ...(s && s.settings) } }; }
   catch { return def; }
 })();
@@ -18,6 +24,7 @@ const S = save.settings;
 const glCanvas = document.getElementById('screen');
 const scene = document.createElement('canvas');
 const ctx = scene.getContext('2d');
+V.ctx = ctx;
 let crt = null;
 try { crt = new CRT(glCanvas, scene); if (!crt.ok) crt = null; } catch (e) { console.warn('CRT disabled', e); crt = null; }
 if (!crt) { glCanvas.replaceWith(scene); scene.id = 'screen'; scene.classList.add('nogl'); }
@@ -25,161 +32,42 @@ if (!crt) { glCanvas.replaceWith(scene); scene.id = 'screen'; scene.classList.ad
 const input = new Input(S);
 const sfx = new Sfx();
 sfx.setMuted(!S.sound);
+setClickSound(() => sfx.beep(1200, 0.04));
 
-let W = 0, H = 0, DPR = 1, U = 1;
+let DPR = 1;
 function resize() {
-  W = innerWidth; H = innerHeight;
+  V.W = innerWidth; V.H = innerHeight;
   DPR = Math.min(devicePixelRatio || 1, 2);
   const maxPx = 2.2e6;
-  if (W * H * DPR * DPR > maxPx) DPR = Math.sqrt(maxPx / (W * H));
-  const pw = Math.round(W * DPR), ph = Math.round(H * DPR);
+  if (V.W * V.H * DPR * DPR > maxPx) DPR = Math.sqrt(maxPx / (V.W * V.H));
+  const pw = Math.round(V.W * DPR), ph = Math.round(V.H * DPR);
   scene.width = pw; scene.height = ph;
   if (crt) { glCanvas.width = pw; glCanvas.height = ph; crt.resize(pw, ph); }
-  U = Math.max(0.8, Math.min(W, H) / 380);
+  V.U = Math.max(0.8, Math.min(V.W, V.H) / 380);
 }
 addEventListener('resize', resize);
 resize();
 
-// ---------------------------------------------------------------- helpers
-const TAU = Math.PI * 2;
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const lerp = (a, b, k) => a + (b - a) * k;
-const font = (px, bold = true) => `${bold ? 'bold ' : ''}${Math.round(px * U)}px "Courier New", ui-monospace, monospace`;
-
-function stars(dv, par) { return dv <= par ? 3 : dv <= par * 2 ? 2 : 1; }
-
-function text(str, x, y, size = 12, align = 'left', alpha = 1, base = 'alphabetic') {
-  ctx.font = font(size);
-  ctx.textAlign = align;
-  ctx.textBaseline = base;
-  ctx.globalAlpha = alpha;
-  ctx.fillText(str, x, y);
-  ctx.globalAlpha = 1;
-}
-
-function wrap(str, maxW, size) {
-  ctx.font = font(size);
-  const words = str.split(' ');
-  const lines = [];
-  let cur = '';
-  for (const w of words) {
-    const t = cur ? cur + ' ' + w : w;
-    if (ctx.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t;
-  }
-  if (cur) lines.push(cur);
-  return lines;
-}
-
-function vecStar(x, y, r, filled) {
-  ctx.beginPath();
-  for (let i = 0; i < 10; i++) {
-    const a = -Math.PI / 2 + i * Math.PI / 5;
-    const rr = i % 2 ? r * 0.45 : r;
-    ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
-  }
-  ctx.closePath();
-  if (filled) { ctx.globalAlpha = 0.85; ctx.fill(); ctx.globalAlpha = 1; }
-  ctx.stroke();
-}
-
-// ---------------------------------------------------------------- UI buttons (drawn in the vector scene)
-let buttons = [];
-function button(label, x, y, w, h, onTap, opts = {}) {
-  const { size = 13, alpha = 1, active = false } = opts;
-  ctx.globalAlpha = alpha;
-  ctx.lineWidth = 1.5;
-  // chamfered vector frame
-  const c = Math.min(8 * U, h / 3);
-  ctx.beginPath();
-  ctx.moveTo(x + c, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + h - c);
-  ctx.lineTo(x + w - c, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + c); ctx.closePath();
-  ctx.stroke();
-  if (active) { ctx.globalAlpha = 0.18 * alpha; ctx.fill(); }
-  ctx.globalAlpha = 1;
-  if (label) text(label, x + w / 2, y + h / 2 + 1, size, 'center', alpha, 'middle');
-  buttons.push({ x, y, w, h, onTap });
-}
-
-// touch pads (fallback when no tilt sensor)
-const pads = new Map(); // pointerId -> zone
-function padZones() {
-  const r = 34 * U, m = 18 * U;
-  return [
-    { id: 'left', x: m + r, y: H - m - r, r, turn: -1 },
-    { id: 'right', x: m + r * 3.4, y: H - m - r, r, turn: 1 },
-    { id: 'up', x: W - m - r, y: H - m - r * 3.4, r, thrust: 1 },
-    { id: 'down', x: W - m - r, y: H - m - r, r, thrust: -1 },
-  ];
-}
-function padAt(x, y) {
-  for (const z of padZones()) if (Math.hypot(x - z.x, y - z.y) < z.r * 1.25) return z;
-  return null;
-}
-function updatePads() {
-  let thrust = 0, turn = 0;
-  for (const z of pads.values()) { if (z.thrust) thrust = z.thrust; if (z.turn) turn = z.turn; }
-  input.touch.thrust = thrust; input.touch.turn = turn;
-}
-const coarse = matchMedia('(pointer: coarse)');
-const showPads = () => state === 'play' && (S.forcePads || (coarse.matches && !input.tiltSeen));
-
 const surface = crt ? glCanvas : scene;
-surface.addEventListener('pointerdown', (e) => {
-  e.preventDefault();
-  sfx.unlock();
-  const x = e.clientX, y = e.clientY;
-  if (showPads()) {
-    const z = padAt(x, y);
-    if (z) { pads.set(e.pointerId, z); updatePads(); return; }
-  }
-  for (let i = buttons.length - 1; i >= 0; i--) {
-    const b = buttons[i];
-    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) { sfx.beep(1200, 0.04); b.onTap(); return; }
-  }
-  if (onBackgroundTap) onBackgroundTap();
-});
-const endPad = (e) => { if (pads.delete(e.pointerId)) updatePads(); };
-surface.addEventListener('pointerup', endPad);
-surface.addEventListener('pointercancel', endPad);
-surface.addEventListener('pointermove', (e) => {
-  if (!pads.has(e.pointerId)) return;
-  const z = padAt(e.clientX, e.clientY);
-  if (z) pads.set(e.pointerId, z); else pads.delete(e.pointerId);
-  updatePads();
-});
-let onBackgroundTap = null;
+attachUI(surface);
+ui.onAnyDown = () => sfx.unlock();
 
-addEventListener('keydown', (e) => {
-  const k = e.key.toLowerCase();
-  sfx.unlock();
-  if (state === 'title' && (k === 'enter' || k === ' ')) startFromTitle();
-  else if (state === 'play') {
-    if (k === 'escape' || k === 'p') pauseGame();
-    else if (k === 'r') startLevel(game.li);
-    else if (k === 't' || k === 'tab') { e.preventDefault(); cycleWarp(); }
-    else if (k === 'c') input.calibrate();
-  } else if (state === 'pause' && (k === 'escape' || k === 'p')) state = 'play';
-  else if (state === 'brief' && (k === 'enter' || k === ' ')) beginFlight();
-  else if (state === 'end') {
-    if (k === 'r') startLevel(game.li);
-    else if (k === 'enter' || k === ' ') nextOrRetry();
-    else if (k === 'escape') state = 'select';
-  } else if ((state === 'select' || state === 'settings') && k === 'escape') state = state === 'settings' ? settingsBack : 'title';
-});
-
-// ---------------------------------------------------------------- background starfield
-const starfield = Array.from({ length: 140 }, () => ({ x: Math.random(), y: Math.random(), z: 0.2 + Math.random() * 0.8 }));
-
-// ---------------------------------------------------------------- game state
+// ---------------------------------------------------------------- state
 let state = 'title';
 let settingsBack = 'select';
 let game = null;
-let fx = { glitch: 0, flash: 0 };
+let planner = null;
+const fx = { glitch: 0, flash: 0 };
 const WARPS = [1, 2, 4, 8];
+const SAS = [['libre', 'LIBRE'], ['pro', 'PRO'], ['retro', 'RETRO'], ['vert', 'VERT'], ['plan', 'PLAN']];
+const CAMS = [['auto', 'AUTO'], ['proche', 'PROCHE'], ['large', 'LARGE']];
+const starfield = Array.from({ length: 140 }, () => ({ x: Math.random(), y: Math.random(), z: 0.2 + Math.random() * 0.8 }));
+const stars = (dv, par) => (dv <= par ? 3 : dv <= par * 1.6 ? 2 : 1);
+const unlocked = (i) => i === 0 || save.best[i - 1] != null || save.best[i] != null;
 
 function startFromTitle() {
   sfx.unlock();
-  input.enableTilt();
+  if (S.control === 'tilt') input.enableTilt();
   const el = document.documentElement;
   if (matchMedia('(pointer: coarse)').matches && el.requestFullscreen && !document.fullscreenElement) {
     el.requestFullscreen().then(() => screen.orientation?.lock?.('landscape').catch(() => {})).catch(() => {});
@@ -188,649 +76,524 @@ function startFromTitle() {
   fx.glitch = 0.6;
 }
 
-function unlocked(i) { return i === 0 || save.best[i - 1] != null || save.best[i] != null; }
-
 function startLevel(li) {
   const L = LEVELS[li];
   const world = new World(L);
-  const ship = world.initialShip();
-  // level bounds for the camera and the "lost in space" test
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  const st = world.states(0);
-  world.bodies.forEach((b, k) => {
-    let rx = st[4 * k], ry = st[4 * k + 1], reach = b.r;
-    if (b.orbit) { const o = b.orbit; const c = typeof o.center === 'number' ? [st[4 * o.center], st[4 * o.center + 1]] : o.center; rx = c[0]; ry = c[1]; reach = o.radius + b.r + (typeof o.center === 'number' && world.bodies[o.center].orbit ? world.bodies[o.center].orbit.radius : 0); }
-    minX = Math.min(minX, rx - reach); maxX = Math.max(maxX, rx + reach);
-    minY = Math.min(minY, ry - reach); maxY = Math.max(maxY, ry + reach);
-  });
-  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
   game = {
-    li, L, world, ship,
-    t: 0, parked: true, headingOffset: 0,
-    fuel: L.fuel, used: 0,
-    warp: 1, capHold: 0,
-    trail: [], trailTimer: 0,
-    pred: null, predTimer: 0,
-    bounds: { cx, cy, w: maxX - minX, h: maxY - minY, lost: Math.max(maxX - minX, maxY - minY) * 0.5 + 900 },
-    cam: { x: cx, y: cy, s: Math.min(W / (maxX - minX + 100), H / (maxY - minY + 100)) },
-    thrustVis: 0, result: null, endTimer: 0, msgTime: 0,
+    li, L, world, ship: world.initialShip(),
+    t: 0, plan: [], fuel: L.fuel, used: 0,
+    warp: 1, sas: 'plan', camMode: 'auto', cam: makeCam(), camInit: false,
+    trail: [], trailTimer: 0, live: null, liveTimer: 0, planPred: null,
+    thrustVis: 0, throttle: 0, result: null, endTimer: 0, landTimer: 0,
+    toast: null, lastBeep: -1, st: new Float64Array(world.bodies.length * 4),
   };
+  input.throttle = 0;
   state = 'brief';
 }
 
+function openPlanner(inFlight) {
+  planner = new Planner(game, {
+    inFlight,
+    onLaunch: (pred) => {
+      game.planPred = pred;
+      planner = null;
+      if (!inFlight && S.control === 'tilt') { state = 'calib'; calibTimer = 1.3; }
+      else state = 'play';
+      fx.glitch = 0.4;
+    },
+    onMenu: () => { planner = null; state = inFlight ? 'pause' : 'select'; },
+  });
+  state = 'plan';
+  sfx.engine(0);
+}
+
 let calibTimer = 0;
-function beginFlight() {
-  state = 'calib';
-  calibTimer = 1.4;
-}
-
-function pauseGame() { if (state === 'play') state = 'pause'; }
-
-function cycleWarp() {
-  const i = WARPS.indexOf(game.warp);
-  game.warp = WARPS[(i + 1) % WARPS.length];
-  fx.glitch = Math.max(fx.glitch, 0.25);
-}
-
-function nextOrRetry() {
-  if (game.result.ok && game.li + 1 < LEVELS.length) startLevel(game.li + 1);
-  else startLevel(game.li);
-}
+function pauseGame() { if (state === 'play') { state = 'pause'; sfx.engine(0); } }
+function cycleWarp() { const i = WARPS.indexOf(game.warp); game.warp = WARPS[(i + 1) % WARPS.length]; fx.glitch = Math.max(fx.glitch, 0.2); }
+function cycleCam() { const i = CAMS.findIndex((c) => c[0] === game.camMode); game.camMode = CAMS[(i + 1) % CAMS.length][0]; }
+function toast(msg, dur = 2.5) { game.toast = { msg, until: clock + dur }; }
 
 function endLevel(ok, reason) {
-  if (game.result) return;
-  const dv = game.used;
-  game.result = { ok, reason, dv, stars: ok ? stars(dv, game.L.par) : 0, record: false };
+  const g = game;
+  if (g.result) return;
+  g.result = { ok, reason, dv: g.used, stars: ok ? stars(g.used, g.L.par) : 0, record: false };
   if (ok) {
-    const prev = save.best[game.li];
-    if (prev == null || dv < prev) { save.best[game.li] = Math.round(dv * 10) / 10; game.result.record = prev != null; persist(); }
+    const prev = save.best[g.li];
+    if (prev == null || g.used < prev) { save.best[g.li] = Math.round(g.used * 10) / 10; g.result.record = prev != null; persist(); }
     sfx.win(); fx.flash = 0.6;
-  } else {
-    sfx.crash(); sfx.lose(); fx.glitch = 1;
-  }
+  } else { sfx.crash(); sfx.lose(); fx.glitch = 1; }
   sfx.engine(0);
-  game.endTimer = 0;
+  input.throttle = 0;
 }
 
-// ---------------------------------------------------------------- simulation
-function updateGame(dt) {
-  const g = game;
-  input.update();
-  const w = g.world;
-  let thrust = g.result ? 0 : input.thrust;
-  const turn = g.result ? 0 : input.turn;
-  if (g.fuel - g.used <= 0) thrust = 0;
-  if (thrust !== 0 && g.warp > 1) g.warp = 1; // burns always happen at real time
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  sfx.unlock();
+  if (state === 'title' && (k === 'enter' || k === ' ')) startFromTitle();
+  else if (state === 'play') {
+    if (k === 'escape' || k === 'p') pauseGame();
+    else if (k === 'r') startLevel(game.li);
+    else if (k === 't') cycleWarp();
+    else if (k === 'v') cycleCam();
+    else if (k === 'm' || k === 'tab') { e.preventDefault(); openPlanner(true); }
+    else if (k >= '1' && k <= '5') game.sas = SAS[+k - 1][0];
+    else if (k === 'c') input.calibrate();
+  } else if (state === 'pause' && (k === 'escape' || k === 'p')) state = 'play';
+  else if (state === 'brief' && (k === 'enter' || k === ' ')) openPlanner(false);
+  else if (state === 'end') {
+    if (k === 'r') startLevel(game.li);
+    else if (k === 'escape') state = 'select';
+  } else if ((state === 'select' || state === 'settings') && k === 'escape') state = state === 'settings' ? settingsBack : 'title';
+});
 
-  // rotation in real time
-  if (g.parked) g.headingOffset += turn * 2.6 * dt;
-  else g.ship.heading += turn * 2.6 * dt;
+// ---------------------------------------------------------------- flight simulation
+function currentNode(g) { return g.plan.find((n) => n.status === 'pending' || n.status === 'active') || null; }
 
-  if (thrust !== 0 && g.parked) {
-    // release from the parking orbit
-    const p = w.parkState(g.t);
-    g.ship = { ...p, heading: p.heading + g.headingOffset };
-    g.parked = false;
-  }
-
-  let gdt = Math.min(dt, 1 / 20) * (g.result ? 0.35 : g.warp);
-  if (g.parked) {
-    g.t += gdt;
-    const p = w.parkState(g.t);
-    g.ship = { ...p, heading: p.heading + g.headingOffset };
-  } else if (!g.result || g.result.ok) {
-    const s = g.ship;
-    while (gdt > 1e-6) {
-      const h = Math.min(gdt, w.adaptiveDt(s, g.t, 1 / 120));
-      let ax = 0, ay = 0;
-      if (thrust !== 0) {
-        const remaining = g.fuel - g.used;
-        let a = THRUST_ACC * thrust;
-        if (Math.abs(a) * h > remaining) a = Math.sign(a) * remaining / h;
-        ax = Math.cos(s.heading) * a; ay = Math.sin(s.heading) * a;
-        g.used += Math.abs(a) * h;
-      }
-      const hit = w.step(s, g.t, h, ax, ay);
-      g.t += h; gdt -= h;
-      if (g.result) continue;
-      if (hit >= 0) {
-        const st = w.st0, o = 4 * hit;
-        const rv = Math.hypot(s.vx - st[o + 2], s.vy - st[o + 3]);
-        // push back onto the surface
-        const dx = s.x - st[o], dy = s.y - st[o + 1], d = Math.hypot(dx, dy) || 1;
-        s.x = st[o] + dx / d * w.bodies[hit].r; s.y = st[o + 1] + dy / d * w.bodies[hit].r;
-        s.vx = st[o + 2]; s.vy = st[o + 3];
-        if (hit === w.target && rv < 14) endLevel(true, 'ATTERRISSAGE EN DOUCEUR');
-        else endLevel(false, `IMPACT SUR ${w.bodies[hit].name}  ${rv.toFixed(0)} U/S`);
-        g.crashAt = { x: s.x, y: s.y, body: hit };
-        break;
-      }
-      const c = w.captureInfo(s, w.st0);
-      if (c.captured) { g.capHold += h; if (g.capHold > 2.5) { endLevel(true, 'ORBITE DE CAPTURE ETABLIE'); } }
-      else g.capHold = 0;
-      if (Math.hypot(s.x - g.bounds.cx, s.y - g.bounds.cy) > g.bounds.lost) { endLevel(false, 'PERDU DANS LE VIDE'); break; }
+function sasHeading(g, st) {
+  const s = g.ship, w = g.world;
+  const ref = s.landed >= 0 ? s.landed : dominantBody(w, st, s.x, s.y);
+  const o = 4 * ref;
+  switch (g.sas) {
+    case 'pro': case 'retro': {
+      const vx = s.vx - st[o + 2], vy = s.vy - st[o + 3];
+      if (Math.hypot(vx, vy) < 0.5) return null;
+      return Math.atan2(vy, vx) + (g.sas === 'retro' ? Math.PI : 0);
     }
+    case 'vert': return Math.atan2(s.y - st[o + 1], s.x - st[o]);
+    case 'plan': {
+      const n = currentNode(g);
+      if (!n || n.t - g.t > 25) return null;
+      if (n.frame == null) Object.assign(n, nodeFrame(w, st, s));
+      return frameDir(st, s, n.frame, n.ref) + n.angle;
+    }
+    default: return null;
   }
-  if (g.result && !g.result.ok) thrust = 0;
-  g.thrust = thrust;
-  g.thrustVis = lerp(g.thrustVis, thrust, Math.min(1, dt * 12));
-  sfx.engine(thrust);
+}
 
-  // trail
+function updateFlight(dt) {
+  const g = game, w = g.world, s = g.ship;
+  input.update(dt);
+  let throttle = g.result ? 0 : input.throttle;
+  if (g.fuel - g.used <= 0.001) throttle = 0;
+  if (throttle > 0 && g.warp > 1) g.warp = 1;
+  const st = w.states(g.t, g.st);
+
+  // attitude: manual input overrides the hold mode
+  if (!g.result || g.result.ok) {
+    if (Math.abs(input.turn) > 0.02) s.heading += input.turn * TURN_RATE * dt;
+    else {
+      const h = sasHeading(g, st);
+      if (h != null) s.heading += clamp(wrapPi(h - s.heading), -TURN_RATE * 1.2 * dt, TURN_RATE * 1.2 * dt);
+    }
+    if (s.landed >= 0) s.heading = s.theta + clamp(wrapPi(s.heading - s.theta), -GROUND_TILT, GROUND_TILT);
+  }
+
+  // node bookkeeping, countdown, warp safety
+  const cur = currentNode(g);
+  if (cur) {
+    const left = cur.t - g.t;
+    if (cur.status === 'pending' && g.warp > 1 && left < 3 + g.warp * 0.8 && left > -1) { g.warp = 1; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} IMMINENTE`); }
+    const sec = Math.ceil(left);
+    if (cur.status === 'pending' && sec <= 3 && sec >= 0 && sec !== g.lastBeep) { g.lastBeep = sec; sfx.beep(sec === 0 ? 1320 : 880, sec === 0 ? 0.25 : 0.08); }
+    if (cur.status === 'pending' && left < -12) { cur.status = 'missed'; toast('MANOEUVRE MANQUEE — REPLANIFIEZ (PLAN)', 3.5); fx.glitch = 0.3; }
+    if (cur.status === 'active' && g.t > cur.t + cur.dv / THRUST_ACC + 20) cur.status = 'done';
+  }
+  if (g.warp > 1 && s.landed < 0) {
+    const n = w.nearest(s, st);
+    if (n.alt < 30 && n.vr < 0) { g.warp = 1; toast('PROXIMITE DU SOL'); }
+  }
+
+  let gdt = Math.min(dt, 1 / 20) * g.warp;
+  if (g.result && !g.result.ok) gdt = 0;
+  while (gdt > 1e-6) {
+    const h = Math.min(gdt, w.adaptiveDt(s, g.t, 1 / 120));
+    let thr = throttle;
+    const remaining = g.fuel - g.used;
+    if (THRUST_ACC * thr * h > remaining) thr = remaining / (THRUST_ACC * h);
+    // automatic engine cut-off at the end of a planned burn (precise execution of the plan)
+    const inNode = cur && cur.status !== 'done' && g.t >= cur.t - 2;
+    if (inNode && S.autoCut && thr > 0) {
+      const need = cur.dv - (cur.dvDone || 0);
+      if (THRUST_ACC * thr * h > need) thr = Math.max(0, need / (THRUST_ACC * h));
+    }
+    const c = w.step(s, g.t, h, thr);
+    const dv = THRUST_ACC * thr * h;
+    g.used += dv;
+    if (inNode && dv > 0) {
+      cur.status = 'active';
+      cur.dvDone = (cur.dvDone || 0) + dv;
+      if (cur.dvDone >= cur.dv - (S.autoCut ? 0.01 : 0.3)) {
+        cur.status = 'done'; sfx.beep(1600, 0.12);
+        if (S.autoCut) { throttle = 0; input.throttle = 0; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
+        else toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPEZ LES GAZ`);
+      }
+    }
+    g.t += h; gdt -= h;
+    if (c && !g.result) { if (onContact(c)) break; }
+    if (!g.result && w.isLost(s)) { endLevel(false, 'PERDU DANS LE VIDE'); break; }
+  }
+  // landed on the target, engine off -> mission complete
+  if (!g.result && s.landed === w.target && throttle === 0) {
+    g.landTimer += dt;
+    if (g.landTimer > 1.5) endLevel(true, padAt(w.bodies[w.target], s.theta) >= 0 ? 'POSE SUR LA PISTE' : 'POSE HORS PISTE');
+  } else g.landTimer = 0;
+
+  g.throttle = throttle;
+  g.thrustVis = lerp(g.thrustVis, throttle, Math.min(1, dt * 12));
+  sfx.engine(throttle);
+
   g.trailTimer -= dt;
-  if (!g.parked && g.trailTimer <= 0 && !(g.result && !g.result.ok)) {
+  if (s.landed < 0 && g.trailTimer <= 0 && !(g.result && !g.result.ok)) {
     g.trailTimer = 0.05;
-    g.trail.push(g.ship.x, g.ship.y);
-    if (g.trail.length > 1600) g.trail.splice(0, 2);
+    g.trail.push(s.x, s.y);
+    if (g.trail.length > 2400) g.trail.splice(0, 2);
   }
-
-  // trajectory prediction (a few times per second is plenty)
-  g.predTimer -= dt;
-  if (!g.result && g.predTimer <= 0) { g.predTimer = thrust !== 0 ? 0.03 : 0.1; g.pred = predict(g); }
+  g.liveTimer -= dt;
+  if (!g.result && g.liveTimer <= 0) {
+    g.liveTimer = throttle > 0 ? 0.04 : 0.12;
+    g.live = s.landed >= 0 ? null : simulatePlan(w, s, g.t, [], { horizon: 70, base: 1 / 15, maxSteps: 5000 });
+  }
   if (g.result) g.endTimer += dt;
 }
 
-/** Ballistic prediction: dotted path, flyby ghosts with speed gain, end marker. */
-function predict(g) {
-  const w = g.world;
-  if (g.parked) return null;
-  const s = { x: g.ship.x, y: g.ship.y, vx: g.ship.vx, vy: g.ship.vy };
-  let t = g.t;
-  const pts = [s.x, s.y], times = [t];
-  const nb = w.bodies.length;
-  const st0 = w.states(t);
-  // bodies we are already close to at t0 (e.g. the one we are leaving) are not flybys
-  const fly = w.bodies.map((b, k) => ({ inside: false, vIn: 0, minD: Infinity, minT: 0, gx: 0, gy: 0, px: 0, py: 0,
-    done: Math.hypot(s.x - st0[4 * k], s.y - st0[4 * k + 1]) < b.r * 5 }));
-  const out = [];
-  let end = null;
-  const tEnd = t + 70;
-  let steps = 0;
-  while (t < tEnd && steps < 5000) {
-    const h = w.adaptiveDt(s, t, 1 / 15);
-    const hit = w.step(s, t, h);
-    t += h; steps++;
-    pts.push(s.x, s.y); times.push(t);
-    const st = w.st0;
-    for (let k = 0; k < nb; k++) {
-      const f = fly[k];
-      if (f.done) continue;
-      const b = w.bodies[k];
-      const dx = s.x - st[4 * k], dy = s.y - st[4 * k + 1];
-      const d = Math.hypot(dx, dy);
-      const R = b.r * 5;
-      if (d < R) {
-        if (!f.inside) { f.inside = true; f.vIn = Math.hypot(s.vx, s.vy); }
-        if (d < f.minD) { f.minD = d; f.minT = t; f.gx = st[4 * k]; f.gy = st[4 * k + 1]; f.px = s.x; f.py = s.y; }
-      } else if (f.inside) {
-        f.inside = false; f.done = true;
-        out.push({ k, gain: Math.hypot(s.vx, s.vy) - f.vIn, ...f });
-      }
-    }
-    if (hit >= 0) { end = { type: hit === w.target ? 'land' : 'hit', x: s.x, y: s.y, t, k: hit }; break; }
-    const c = w.captureInfo(s, st);
-    if (c.captured) { end = { type: 'capture', x: s.x, y: s.y, t }; break; }
-    if (Math.hypot(s.x - g.bounds.cx, s.y - g.bounds.cy) > g.bounds.lost) { end = { type: 'lost', x: s.x, y: s.y, t }; break; }
+/** Ground contact: soft & upright & flat -> landed, otherwise crash. Returns true if the step loop must stop. */
+function onContact(c) {
+  const g = game, w = g.world, s = g.ship, b = w.bodies[c.k];
+  const relV = Math.hypot(c.rvx, c.rvy);
+  const tilt = Math.abs(wrapPi(s.heading - c.th));
+  const slope = terrainSlope(b, c.th);
+  if (b.kind === 'star') { crash(`DESINTEGRE PAR ${b.name}`, s); return true; }
+  if (relV <= 7 && tilt < 0.42 && slope < 0.3) {
+    w.placeLanded(s, c.k, c.th, g.t);
+    s.heading = c.th;
+    if (relV > 1.5) { sfx.beep(140, 0.12, 'triangle', 0.3); fx.glitch = Math.max(fx.glitch, relV / 20); }
+    if (c.k === w.target) toast(padAt(b, c.th) >= 0 ? 'CONTACT — SUR LA PISTE' : 'CONTACT', 2);
+    return false;
   }
-  for (let k = 0; k < nb; k++) {
-    const f = fly[k];
-    if (f.inside && !f.done) out.push({ k, gain: Math.hypot(s.vx, s.vy) - f.vIn, ...f, open: true });
+  const why = relV > 7 ? `TROP RAPIDE ${relV.toFixed(1)} U/S` : tilt >= 0.42 ? `MAUVAISE ASSIETTE ${(tilt * 57.3).toFixed(0)}°` : `PENTE TROP FORTE ${(slope * 57.3).toFixed(0)}°`;
+  crash(`CRASH SUR ${b.name} — ${why}`, s);
+  return true;
+}
+function crash(reason, s) { game.crashAt = { x: s.x, y: s.y }; endLevel(false, reason); }
+
+// ---------------------------------------------------------------- flight camera
+function updateCamera(dt, instant) {
+  const g = game, w = g.world, s = g.ship, cam = g.cam, { W, H, U } = V;
+  const st = w.states(g.t, g.st);
+  const near = w.nearest(s, st);
+  const hudTop = 46 * U, hudBot = 90 * U;
+  const availH = H - hudTop - hudBot, availW = W - 140 * U;
+  cam.oy = (hudTop - hudBot) / 2; cam.ox = 0;
+  // far framing: ship + target (+ whole level in LARGE)
+  let box;
+  if (g.camMode === 'large') { const b = w.bounds; box = [b.minX, b.minY, b.maxX, b.maxY]; }
+  else {
+    const tk = 4 * w.target, r = w.captureR;
+    box = [Math.min(s.x, st[tk] - r), Math.min(s.y, st[tk + 1] - r), Math.max(s.x, st[tk] + r), Math.max(s.y, st[tk + 1] + r)];
   }
-  return { pts, times, fly: out, end };
+  const farS = clamp(Math.min(availW / (box[2] - box[0] + 60), availH / (box[3] - box[1] + 60)), 0.05, 3);
+  const farX = (box[0] + box[2]) / 2, farY = (box[1] + box[3]) / 2;
+  // close framing: ground below, local vertical up
+  const vis = clamp(near.alt * 2.4 + 26, 30, 500);
+  const closeS = availH / vis;
+  const off = Math.min(near.alt, vis * 0.5) * 0.45;
+  const closeX = s.x - near.nx * off, closeY = s.y - near.ny * off;
+  const closeRot = -(near.th + Math.PI / 2);
+  const b = w.bodies[near.k];
+  let k;
+  if (g.camMode === 'large') k = 0;
+  else if (g.camMode === 'proche') k = 1;
+  else { const a0 = 25, a1 = Math.max(70, b.r * 2.2); k = 1 - clamp((near.alt - a0) / (a1 - a0), 0, 1); k = k * k * (3 - 2 * k); }
+  if (b.kind === 'star') k = 0;
+  const ts = Math.exp(lerp(Math.log(farS), Math.log(Math.max(closeS, farS)), k));
+  const tx = lerp(farX, closeX, k), ty = lerp(farY, closeY, k);
+  const trot = k > 0.02 ? closeRot * 1 : 0;
+  const f = instant ? 1 : Math.min(1, dt * 3);
+  cam.s = Math.exp(lerp(Math.log(cam.s), Math.log(ts), f));
+  cam.x = lerp(cam.x, tx, f); cam.y = lerp(cam.y, ty, f);
+  const rotTarget = k > 0.02 ? trot : 0;
+  const rotW = instant ? 1 : Math.min(1, dt * 2.5) * (k > 0.02 ? 1 : 0.6);
+  cam.rot += wrapPi(rotTarget - cam.rot) * rotW;
+  return { near, st };
 }
 
-// ---------------------------------------------------------------- camera
-function updateCamera(dt, instant = false) {
-  const g = game, w = g.world;
-  const st = w.states(g.t);
-  const tk = 4 * w.target;
-  const pts = [[g.ship.x, g.ship.y], [st[tk] - w.captureR, st[tk + 1] - w.captureR], [st[tk] + w.captureR, st[tk + 1] + w.captureR]];
-  if (g.parked) { const sk = 4 * g.L.start; const r = (g.L.startAlt || 60) + 30; pts.push([st[sk] - r, st[sk + 1] - r], [st[sk] + r, st[sk + 1] + r]); }
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const [x, y] of pts) { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); }
-  const pad = 70;
-  const hudTop = 52 * U, hudBot = 64 * U;
-  const availH = H - hudTop - hudBot;
-  let s = Math.min(W * 0.86 / (maxX - minX + pad), availH * 0.9 / (maxY - minY + pad));
-  s = clamp(s, 0.12, 1.6);
-  const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
-  const k = instant ? 1 : Math.min(1, dt * 1.6);
-  g.cam.s = Math.exp(lerp(Math.log(g.cam.s), Math.log(s), k));
-  g.cam.x = lerp(g.cam.x, cx, k);
-  g.cam.y = lerp(g.cam.y, cy, k);
-  g.cam.oy = (hudTop - hudBot) / 2;
-}
-
-const toScreen = (x, y) => [(x - game.cam.x) * game.cam.s + W / 2, (y - game.cam.y) * game.cam.s + H / 2 + game.cam.oy];
-
-// ---------------------------------------------------------------- drawing: world
+// ---------------------------------------------------------------- drawing: flight
 function drawStarfield(px = 0, py = 0) {
+  const { W, H } = V;
   ctx.fillStyle = '#fff';
   for (const s of starfield) {
     const x = ((s.x * W - px * s.z * 0.05) % W + W) % W;
     const y = ((s.y * H - py * s.z * 0.05) % H + H) % H;
-    ctx.globalAlpha = 0.15 + 0.3 * s.z;
+    ctx.globalAlpha = 0.12 + 0.28 * s.z;
     ctx.fillRect(x, y, 1.2, 1.2);
   }
   ctx.globalAlpha = 1;
 }
 
-const rockShapes = new Map();
-function rockShape(b) {
-  if (!rockShapes.has(b)) {
-    const n = 11, arr = [];
-    let seed = b.i * 97 + 13;
-    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-    for (let i = 0; i < n; i++) arr.push(0.78 + rnd() * 0.3);
-    rockShapes.set(b, arr);
-  }
-  return rockShapes.get(b);
-}
-
-function drawBody(b, x, y, t, s, isTarget, isStart) {
-  const r = b.r * s;
-  ctx.lineWidth = 1.6;
-  if (b.kind === 'rock') {
-    const sh = rockShape(b);
-    ctx.beginPath();
-    sh.forEach((k, i) => { const a = i / sh.length * TAU + t * b.spin * 0.3; ctx.lineTo(x + Math.cos(a) * r * k, y + Math.sin(a) * r * k); });
-    ctx.closePath(); ctx.stroke();
-    ctx.globalAlpha = 0.4;
-    ctx.beginPath();
-    const a0 = t * b.spin * 0.3;
-    ctx.arc(x + Math.cos(a0 + 1) * r * 0.35, y + Math.sin(a0 + 1) * r * 0.35, r * 0.18, 0, TAU);
-    ctx.stroke(); ctx.globalAlpha = 1;
-    return;
-  }
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.stroke();
-  if (b.kind === 'star') {
-    ctx.globalAlpha = 0.55;
-    ctx.beginPath(); ctx.arc(x, y, r * 0.7, 0, TAU); ctx.stroke();
-    const n = 16;
-    for (let i = 0; i < n; i++) {
-      const a = i / n * TAU + t * 0.1;
-      const l = 1.15 + 0.25 * (0.5 + 0.5 * Math.sin(t * 3 + i * 1.7));
-      ctx.beginPath();
-      ctx.moveTo(x + Math.cos(a) * r * 1.08, y + Math.sin(a) * r * 1.08);
-      ctx.lineTo(x + Math.cos(a) * r * l, y + Math.sin(a) * r * l);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-    return;
-  }
-  // wireframe globe: rotating meridians + parallels
-  ctx.save();
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.clip();
-  ctx.globalAlpha = 0.45;
-  ctx.lineWidth = 1.1;
-  for (let i = 0; i < 3; i++) {
-    const ph = ((t * b.spin * 0.25 + i / 3) % 1) * Math.PI;
-    const rx = Math.abs(Math.cos(ph)) * r;
-    ctx.beginPath(); ctx.ellipse(x, y, rx + 0.01, r, 0, 0, TAU); ctx.stroke();
-  }
-  for (const k of [-0.5, 0, 0.5]) {
-    const yy = y + k * r, hw = Math.sqrt(1 - k * k) * r;
-    ctx.beginPath(); ctx.ellipse(x, yy, hw, hw * 0.18, 0, 0, TAU); ctx.stroke();
-  }
-  ctx.restore();
-  if (b.rings) {
-    ctx.globalAlpha = 0.7;
-    for (let i = 0; i < b.rings; i++) {
-      ctx.beginPath(); ctx.ellipse(x, y, r * (1.5 + i * 0.25), r * (0.38 + i * 0.06), -0.35, 0.05 * Math.PI, 0.95 * Math.PI, true); ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-  }
-  ctx.globalAlpha = 1;
-}
-
-function dashedCircle(x, y, r, dash, alpha, rot = 0) {
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.setLineDash(dash);
-  ctx.lineDashOffset = rot;
-  ctx.lineWidth = 1.2;
-  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.stroke();
-  ctx.restore();
-}
-
-function drawShip(x, y, a, thrust, scale = 1) {
-  const z = 9 * U * scale;
-  ctx.save();
-  ctx.translate(x, y); ctx.rotate(a);
-  ctx.lineWidth = 1.7;
-  // capsule body
-  ctx.beginPath();
-  ctx.moveTo(z * 1.3, 0);
-  ctx.lineTo(z * 0.2, -z * 0.7);
-  ctx.lineTo(-z * 0.6, -z * 0.6);
-  ctx.lineTo(-z * 0.6, z * 0.6);
-  ctx.lineTo(z * 0.2, z * 0.7);
-  ctx.closePath(); ctx.stroke();
-  // legs
-  ctx.beginPath();
-  ctx.moveTo(-z * 0.4, -z * 0.6); ctx.lineTo(-z * 1.0, -z * 1.05);
-  ctx.moveTo(-z * 0.4, z * 0.6); ctx.lineTo(-z * 1.0, z * 1.05);
-  ctx.moveTo(-z * 1.2, -z * 1.05); ctx.lineTo(-z * 0.8, -z * 1.05);
-  ctx.moveTo(-z * 1.2, z * 1.05); ctx.lineTo(-z * 0.8, z * 1.05);
-  ctx.stroke();
-  // window
-  ctx.beginPath(); ctx.arc(z * 0.25, 0, z * 0.22, 0, TAU); ctx.stroke();
-  // main engine flame
-  if (thrust > 0.02) {
-    const l = z * (0.8 + thrust * 2.2) * (0.8 + Math.random() * 0.4);
-    ctx.beginPath();
-    ctx.moveTo(-z * 0.6, -z * 0.3); ctx.lineTo(-z * 0.6 - l, (Math.random() - 0.5) * z * 0.3); ctx.lineTo(-z * 0.6, z * 0.3);
-    ctx.moveTo(-z * 0.6, -z * 0.12); ctx.lineTo(-z * 0.6 - l * 0.55, 0); ctx.lineTo(-z * 0.6, z * 0.12);
-    ctx.stroke();
-  } else if (thrust < -0.02) {
-    // retro thrusters on the nose
-    const l = z * (0.4 + -thrust * 1.3) * (0.8 + Math.random() * 0.4);
-    ctx.beginPath();
-    ctx.moveTo(z * 0.5, -z * 0.5); ctx.lineTo(z * 0.5 + l, -z * 0.9);
-    ctx.moveTo(z * 0.5, z * 0.5); ctx.lineTo(z * 0.5 + l, z * 0.9);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function drawPolyline(pts, from, to, step = 2) {
-  ctx.beginPath();
-  for (let i = from; i < to; i += step) {
-    const [x, y] = toScreen(pts[i], pts[i + 1]);
-    if (i === from) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-}
-
-function drawWorld(time) {
-  const g = game, w = g.world, cam = g.cam;
-  const st = w.states(g.t);
-  drawStarfield(cam.x * cam.s, cam.y * cam.s);
+function drawFlightWorld(time, near, st) {
+  const g = game, w = g.world, cam = g.cam, s = g.ship, U = V.U;
+  drawStarfield(cam.x * cam.s * Math.cos(cam.rot), cam.y * cam.s);
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
+  const low = near.alt < 80 && s.landed < 0 || s.landed >= 0;
+  drawSystem(w, g.t, cam, time, { hideTarget: near.k === w.target && low });
 
-  // orbits of moving bodies (faint dots)
-  w.bodies.forEach((b) => {
-    if (!b.orbit) return;
-    const o = b.orbit;
-    const c = typeof o.center === 'number' ? [st[4 * o.center], st[4 * o.center + 1]] : o.center;
-    const [x, y] = toScreen(c[0], c[1]);
-    dashedCircle(x, y, o.radius * cam.s, [1, 7], 0.25);
-  });
-
+  // flight plan (dim) and where you should be on it now
+  if (g.planPred) {
+    drawPath(cam, g.planPred, { dash: [9, 7], alpha: 0.3, fade: false, width: 1.1 });
+    const at = pathAt(g.planPred, g.t);
+    if (at && !at.after && s.landed < 0) {
+      const [x, y] = toScreen(cam, at.x, at.y);
+      ctx.globalAlpha = 0.6; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.rect(x - 4, y - 4, 8, 8); ctx.stroke();
+      text('PLAN', x + 7, y - 6, 8, 'left', 0.5);
+      ctx.globalAlpha = 1;
+    }
+  }
   // trail
   if (g.trail.length > 4) {
     ctx.globalAlpha = 0.35; ctx.lineWidth = 1;
-    drawPolyline([...g.trail, g.ship.x, g.ship.y], 0, g.trail.length + 2);
-    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    for (let i = 0; i < g.trail.length; i += 2) { const [x, y] = toScreen(cam, g.trail[i], g.trail[i + 1]); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); }
+    const [x, y] = toScreen(cam, s.x, s.y); ctx.lineTo(x, y);
+    ctx.stroke(); ctx.globalAlpha = 1;
   }
-
-  // parking orbit
-  if (g.parked) {
-    const sk = 4 * g.L.start;
-    const [x, y] = toScreen(st[sk], st[sk + 1]);
-    dashedCircle(x, y, (g.L.startAlt || 60) * cam.s, [3, 6], 0.55, -time * 20);
+  // live ballistic prediction: the slingshot lines
+  if (g.live && !g.result) {
+    drawPath(cam, g.live, { time });
+    drawFlybys(cam, g.live, w, time);
+    drawPathEnd(cam, g.live, w, g.t, !low);
   }
-
-  // prediction: the "slingshot lines"
-  const p = g.pred;
-  if (p && p.pts.length > 4) {
-    ctx.save();
-    ctx.setLineDash([2.5, 6]);
-    ctx.lineDashOffset = -time * 14;
-    ctx.lineWidth = 1.5;
-    const n = p.pts.length;
-    const chunks = 6;
-    for (let c = 0; c < chunks; c++) {
-      const a = Math.floor(c * n / chunks / 2) * 2, b = Math.min(n, Math.floor((c + 1) * n / chunks / 2) * 2 + 2);
-      ctx.globalAlpha = 0.95 - c * 0.12;
-      drawPolyline(p.pts, a, b, 2);
-    }
-    ctx.restore();
-    // flyby ghosts: where the body will be when we pass it, and the speed gained
-    ctx.lineWidth = 1.2;
-    for (const f of p.fly) {
-      const b = w.bodies[f.k];
-      if (f.minD > b.r * 5) continue;
-      const [gx, gy] = toScreen(f.gx, f.gy);
-      const [px, py] = toScreen(f.px, f.py);
-      if (b.orbit) dashedCircle(gx, gy, b.r * cam.s, [4, 4], 0.6, time * 10);
-      // periapsis tick
-      ctx.globalAlpha = 0.9;
-      ctx.beginPath(); ctx.arc(px, py, 3, 0, TAU); ctx.stroke();
-      if (b.orbit && Math.abs(f.gain) > 0.4 && !f.open) {
-        const label = `FRONDE ${f.gain > 0 ? '+' : ''}${f.gain.toFixed(1)}`;
-        const dx = px - gx, dy = py - gy, d = Math.hypot(dx, dy) || 1;
-        text(label, px + dx / d * 16, py + dy / d * 16 + 4, 10, dx >= 0 ? 'left' : 'right', 0.95);
-      }
-      ctx.globalAlpha = 1;
-    }
-    if (p.end) {
-      const [x, y] = toScreen(p.end.x, p.end.y);
-      ctx.globalAlpha = 0.95; ctx.lineWidth = 1.6;
-      if (p.end.type === 'hit') {
-        const z = 7;
-        ctx.beginPath(); ctx.moveTo(x - z, y - z); ctx.lineTo(x + z, y + z); ctx.moveTo(x + z, y - z); ctx.lineTo(x - z, y + z); ctx.stroke();
-        text(`IMPACT T-${(p.end.t - g.t).toFixed(0)}S`, x + 10, y - 10, 10, 'left', 0.9);
-      } else if (p.end.type === 'capture' || p.end.type === 'land') {
-        ctx.beginPath(); ctx.arc(x, y, 7, 0, TAU); ctx.stroke();
-        ctx.beginPath(); ctx.arc(x, y, 2, 0, TAU); ctx.stroke();
-        text(`CAPTURE T-${(p.end.t - g.t).toFixed(0)}S`, x + 10, y - 10, 10, 'left', 0.9);
-      }
-      ctx.globalAlpha = 1;
+  // ground radar line
+  if (near.alt < 90 && s.landed < 0 && !g.result) {
+    const b = w.bodies[near.k];
+    if (b.kind !== 'star') {
+      const o = 4 * near.k;
+      const gx = st[o] + near.nx * (near.d - near.alt - LEG_H), gy = st[o + 1] + near.ny * (near.d - near.alt - LEG_H);
+      const [x0, y0] = toScreen(cam, s.x, s.y), [x1, y1] = toScreen(cam, gx, gy);
+      ctx.save(); ctx.setLineDash([2, 5]); ctx.globalAlpha = 0.5; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); ctx.restore();
+      ctx.beginPath(); ctx.moveTo(x1 - 6, y1); ctx.lineTo(x1 + 6, y1); ctx.globalAlpha = 0.8; ctx.stroke(); ctx.globalAlpha = 1;
     }
   }
-
-  // bodies
-  w.bodies.forEach((b, k) => {
-    const [x, y] = toScreen(st[4 * k], st[4 * k + 1]);
-    const isT = k === w.target, isS = k === g.L.start;
-    drawBody(b, x, y, time, cam.s, isT, isS);
-    if (isT) {
-      const cr = w.captureR * cam.s;
-      dashedCircle(x, y, cr, [6, 6], 0.7, time * 8);
-      // corner brackets
-      const q = cr + 6, l = 8;
-      ctx.lineWidth = 1.5; ctx.beginPath();
-      for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-        ctx.moveTo(x + sx * q, y + sy * (q - l)); ctx.lineTo(x + sx * q, y + sy * q); ctx.lineTo(x + sx * (q - l), y + sy * q);
-      }
-      ctx.stroke();
-      text('CIBLE', x, y - q - 6, 10, 'center', 0.9);
-      if (g.capHold > 0) text(`CAPTURE ${(g.capHold / 2.5 * 100).toFixed(0)}%`, x, y + q + 14, 10, 'center', 0.5 + 0.5 * Math.sin(time * 12));
-    } else if (b.kind !== 'rock' && b.r * cam.s > 6) {
-      text(b.name, x, y + b.r * cam.s + 13, 9, 'center', 0.5);
-    }
-  });
-
-  // ship
+  // ship + attitude markers
   if (!(g.result && !g.result.ok)) {
-    const [x, y] = toScreen(g.ship.x, g.ship.y);
-    drawShip(x, y, g.ship.heading, g.thrustVis);
-    // heading tick when parked
-    if (g.parked) {
-      ctx.globalAlpha = 0.5 + 0.5 * Math.sin(time * 5);
-      const a = g.ship.heading;
-      ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * 18 * U, y + Math.sin(a) * 18 * U); ctx.lineTo(x + Math.cos(a) * 30 * U, y + Math.sin(a) * 30 * U); ctx.stroke();
+    const [x, y] = toScreen(cam, s.x, s.y);
+    const a = s.heading + cam.rot;
+    drawShip(x, y, a, g.thrustVis, shipPx(cam));
+    const R = Math.max(shipPx(cam) * 2.2, 26 * U);
+    const mark = (ang, kind, alpha = 0.8) => {
+      const mx = x + Math.cos(ang + cam.rot) * R, my = y + Math.sin(ang + cam.rot) * R;
+      ctx.globalAlpha = alpha; ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      if (kind === 'pro') { ctx.arc(mx, my, 4, 0, TAU); ctx.moveTo(mx + 1, my); ctx.arc(mx, my, 1, 0, TAU); }
+      else if (kind === 'retro') { ctx.arc(mx, my, 4, 0, TAU); ctx.moveTo(mx - 3, my - 3); ctx.lineTo(mx + 3, my + 3); ctx.moveTo(mx + 3, my - 3); ctx.lineTo(mx - 3, my + 3); }
+      else if (kind === 'plan') { ctx.moveTo(mx, my - 6); ctx.lineTo(mx + 6, my); ctx.lineTo(mx, my + 6); ctx.lineTo(mx - 6, my); ctx.closePath(); }
+      else { ctx.moveTo(x + Math.cos(ang + cam.rot) * (R - 5), y + Math.sin(ang + cam.rot) * (R - 5)); ctx.lineTo(mx, my); }
+      ctx.stroke(); ctx.globalAlpha = 1;
+    };
+    if (!g.result) {
+      const ref = s.landed >= 0 ? s.landed : dominantBody(w, st, s.x, s.y), o = 4 * ref;
+      const vx = s.vx - st[o + 2], vy = s.vy - st[o + 3];
+      if (Math.hypot(vx, vy) > 0.5) { const pa = Math.atan2(vy, vx); mark(pa, 'pro', 0.6); mark(pa + Math.PI, 'retro', 0.45); }
+      const n = currentNode(g);
+      if (n && n.t - g.t < 25) {
+        const h = sasHeading({ ...g, sas: 'plan' }, st);
+        if (h != null) mark(h, 'plan', 0.6 + 0.4 * Math.sin(time * 8));
+      }
+      // heading tick
+      ctx.globalAlpha = 0.9; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * (R - 8), y + Math.sin(a) * (R - 8)); ctx.lineTo(x + Math.cos(a) * (R + 4), y + Math.sin(a) * (R + 4)); ctx.stroke();
       ctx.globalAlpha = 1;
     }
   } else if (g.crashAt) {
-    drawExplosion(g, time);
+    const [x, y] = toScreen(cam, g.crashAt.x, g.crashAt.y);
+    const k = Math.min(1, g.endTimer / 1.2);
+    ctx.lineWidth = 1.5;
+    for (let i = 0; i < 14; i++) {
+      const aa = i * 2.39996 + 0.3, r0 = k * 40 * U * (0.5 + (i % 3) * 0.3), r1 = r0 + 6 * U;
+      ctx.globalAlpha = 1 - k * 0.8;
+      ctx.beginPath(); ctx.moveTo(x + Math.cos(aa) * r0, y + Math.sin(aa) * r0); ctx.lineTo(x + Math.cos(aa) * r1, y + Math.sin(aa) * r1); ctx.stroke();
+    }
+    ctx.globalAlpha = 1 - k; ctx.beginPath(); ctx.arc(x, y, k * 26 * U, 0, TAU); ctx.stroke(); ctx.globalAlpha = 1;
   }
-
-  // off-screen arrow to the target
+  // target off-screen arrow
   {
     const tk = 4 * w.target;
-    const [x, y] = toScreen(st[tk], st[tk + 1]);
-    const m = 26;
-    if (x < m || x > W - m || y < 52 * U || y > H - 64 * U) {
-      const cx = W / 2, cy = H / 2, a = Math.atan2(y - cy, x - cx);
-      const ex = clamp(x, m, W - m), ey = clamp(y, 56 * U, H - 70 * U);
+    const [x, y] = toScreen(cam, st[tk], st[tk + 1]);
+    const m = 30, { W, H } = V;
+    if (!low && (x < m || x > W - m || y < 50 * U || y > H - 96 * U)) {
+      const a = Math.atan2(y - H / 2, x - W / 2);
+      const ex = clamp(x, m + 40 * U, W - m - 70 * U), ey = clamp(y, 56 * U, H - 110 * U);
       ctx.save(); ctx.translate(ex, ey); ctx.rotate(a);
-      ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(8, 0); ctx.lineTo(-6, -6); ctx.lineTo(-3, 0); ctx.lineTo(-6, 6); ctx.closePath(); ctx.stroke();
+      ctx.lineWidth = 1.6; ctx.beginPath(); ctx.moveTo(9, 0); ctx.lineTo(-6, -6); ctx.lineTo(-3, 0); ctx.lineTo(-6, 6); ctx.closePath(); ctx.stroke();
       ctx.restore();
+      text('CIBLE', ex, ey + 16, 8, 'center', 0.6);
     }
   }
 }
 
-function drawExplosion(g, time) {
-  const [x, y] = toScreen(g.crashAt.x, g.crashAt.y);
-  const k = Math.min(1, g.endTimer / 1.2);
-  ctx.lineWidth = 1.5;
-  for (let i = 0; i < 14; i++) {
-    const a = i * 2.39996 + 0.3;
-    const r0 = k * 40 * U * (0.5 + (i % 3) * 0.3), r1 = r0 + 6 * U;
-    ctx.globalAlpha = 1 - k * 0.8;
-    ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * r0, y + Math.sin(a) * r0); ctx.lineTo(x + Math.cos(a) * r1, y + Math.sin(a) * r1); ctx.stroke();
-  }
-  ctx.globalAlpha = 1 - k;
-  ctx.beginPath(); ctx.arc(x, y, k * 26 * U, 0, TAU); ctx.stroke();
-  ctx.globalAlpha = 1;
-}
-
-// ---------------------------------------------------------------- drawing: HUD
-function drawHUD(time) {
-  const g = game, w = g.world;
+// ---------------------------------------------------------------- HUD and controls
+function drawHUD(time, near, st) {
+  const g = game, w = g.world, s = g.ship, { W, H, U } = V;
   const m = 12 * U;
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff'; ctx.lineWidth = 1.4;
 
-  text(`NIV ${g.li + 1}  ${g.L.name}`, m, m + 12 * U, 12);
-  const tt = Math.floor(g.t);
-  text(`T+${String(Math.floor(tt / 60)).padStart(2, '0')}:${String(tt % 60).padStart(2, '0')}`, m, m + 27 * U, 10, 'left', 0.7);
+  text(`NIV ${g.li + 1} ${g.L.name}`, m, m + 11 * U, 11);
+  text(`T+${fmtT(g.t)}${g.warp > 1 ? `  ▶▶ X${g.warp}` : ''}`, m, m + 26 * U, 10, 'left', 0.75);
 
   // fuel gauge with par marker
-  const gw = Math.min(260 * U, W * 0.4), gx = W / 2 - gw / 2, gy = m + 2 * U, gh = 10 * U;
+  const gw = Math.min(240 * U, W * 0.34), gx = W / 2 - gw / 2, gy = m, gh = 9 * U;
   const left = Math.max(0, g.fuel - g.used);
   ctx.strokeRect(gx, gy, gw, gh);
-  ctx.globalAlpha = 0.8;
-  ctx.fillRect(gx + 2, gy + 2, Math.max(0, (gw - 4) * left / g.fuel), gh - 4);
-  ctx.globalAlpha = 1;
+  ctx.globalAlpha = 0.8; ctx.fillRect(gx + 2, gy + 2, Math.max(0, (gw - 4) * left / g.fuel), gh - 4); ctx.globalAlpha = 1;
   const parX = gx + gw * (1 - g.L.par / g.fuel);
-  ctx.beginPath(); ctx.moveTo(parX, gy - 4 * U); ctx.lineTo(parX, gy + gh + 4 * U); ctx.stroke();
-  text(`ΔV ${g.used.toFixed(1)}  PAR ${g.L.par}`, W / 2, gy + gh + 14 * U, 10, 'center', g.used > g.L.par ? 0.55 + 0.4 * Math.sin(time * 8) : 0.85);
-  if (left <= 0) text('RESERVOIR VIDE', W / 2, gy + gh + 28 * U, 11, 'center', 0.6 + 0.4 * Math.sin(time * 10));
+  ctx.beginPath(); ctx.moveTo(parX, gy - 3 * U); ctx.lineTo(parX, gy + gh + 3 * U); ctx.stroke();
+  text(`ΔV ${g.used.toFixed(1)} / PAR ${g.L.par}`, W / 2, gy + gh + 12 * U, 9, 'center', g.used > g.L.par ? 0.55 + 0.4 * Math.sin(time * 8) : 0.85);
+
+  // guidance for the next maneuver
+  const n = currentNode(g);
+  let gl = null, ga = 0.9;
+  if (n) {
+    const idx = g.plan.indexOf(n) + 1, left2 = n.t - g.t;
+    if (n.status === 'active') { gl = `MANOEUVRE ${idx} — POUSSEZ ! RESTE ΔV ${dvLeft(n).toFixed(1)}`; ga = 0.75 + 0.25 * Math.sin(time * 10); }
+    else if (left2 > 0) gl = `MANOEUVRE ${idx} DANS ${left2.toFixed(left2 < 10 ? 1 : 0)}S  ΔV ${n.dv.toFixed(1)}  ${g.sas === 'plan' ? '◇ AUTO' : '◇ VISEZ LE LOSANGE'}`;
+    else { gl = `MANOEUVRE ${idx} : ALLUMEZ !  ΔV ${n.dv.toFixed(1)}`; ga = 0.6 + 0.4 * Math.sin(time * 12); }
+  } else if (g.plan.length) gl = s.landed === w.target ? 'COUPEZ LES GAZ' : 'PLAN TERMINE — POSEZ-VOUS SUR LA CIBLE';
+  if (gl) text(gl, W / 2, gy + gh + 27 * U, 10, 'center', ga);
+  if (n && n.status === 'active') {
+    const bw = gw, by = gy + gh + 33 * U;
+    ctx.strokeRect(gx, by, bw, 5 * U);
+    ctx.fillRect(gx, by, bw * clamp((n.dvDone || 0) / n.dv, 0, 1), 5 * U);
+  }
+  if (g.toast && clock < g.toast.until) text(g.toast.msg, W / 2, H * 0.3, 12, 'center', 0.7 + 0.3 * Math.sin(time * 10));
+  if (left <= 0) text('RESERVOIR VIDE', W / 2, H * 0.3 + 18 * U, 12, 'center', 0.6 + 0.4 * Math.sin(time * 10));
 
   // top-right buttons
-  const bs = 34 * U;
-  button('II', W - m - bs, m, bs, bs, pauseGame, { size: 13 });
-  button(`X${g.warp}`, W - m - bs * 2 - 8 * U, m, bs, bs, cycleWarp, { size: 11, active: g.warp > 1 });
-  if (input.tiltSeen) button('CAL', W - m - bs * 3 - 16 * U, m, bs, bs, () => { input.calibrate(); fx.glitch = 0.3; }, { size: 10 });
+  const bs = 32 * U, gap = 6 * U;
+  let bx = W - m - bs;
+  button('II', bx, m, bs, bs, pauseGame, { size: 12 }); bx -= bs * 1.6 + gap;
+  button('PLAN', bx, m, bs * 1.6, bs, () => openPlanner(true), { size: 9 }); bx -= bs * 1.9 + gap;
+  button(`VUE ${CAMS.find((c) => c[0] === g.camMode)[1]}`, bx, m, bs * 1.9, bs, cycleCam, { size: 8 }); bx -= bs * 1.2 + gap;
+  button(`X${g.warp}`, bx, m, bs * 1.2, bs, cycleWarp, { size: 10, active: g.warp > 1 });
+  if (S.control === 'tilt') { bx -= bs + gap; button('CAL', bx, m, bs, bs, () => { input.calibrate(); fx.glitch = 0.3; }, { size: 9 }); }
 
-  // telemetry
-  const st = w.states(g.t);
-  const c = w.captureInfo(g.ship, st);
-  const tY = H - m;
-  if (!showPads()) {
-    text(`DIST ${c.d.toFixed(0)}`, W - m, tY - 28 * U, 10, 'right', 0.75);
-    text(`V.REL ${c.relV.toFixed(1)}`, W - m, tY - 14 * U, 10, 'right', 0.75);
-    text(`V.CAPT ${c.vesc.toFixed(1)}`, W - m, tY, 10, 'right', c.relV < c.vesc ? 1 : 0.5);
+  // telemetry: landing data near the ground, navigation data otherwise
+  const b = w.bodies[near.k];
+  const tx = W / 2, ty = H - 62 * U;
+  if ((near.alt < 160 || s.landed >= 0) && b.kind !== 'star') {
+    const tilt = Math.abs(wrapPi(s.heading - near.th)) * 57.3;
+    const slope = terrainSlope(b, near.th) * 57.3;
+    const pad = padAt(b, near.th) >= 0;
+    const vr = near.vr, vt = near.vt;
+    const speed = Math.hypot(vr, vt);
+    const warn = (bad) => (bad ? 0.5 + 0.5 * Math.sin(time * 14) : 0.9);
+    const lx = m, ly = 60 * U, lh = 14 * U;
+    text(`${b.name}`, lx, ly, 10, 'left', 0.9);
+    text(`ALT    ${Math.max(0, near.alt).toFixed(1)}`, lx, ly + lh, 10, 'left', 0.9);
+    text(`V.VERT ${vr.toFixed(1)}`, lx, ly + 2 * lh, 10, 'left', warn(vr < -7 && near.alt < 30));
+    text(`V.HOR  ${vt.toFixed(1)}`, lx, ly + 3 * lh, 10, 'left', warn(Math.abs(vt) > 5 && near.alt < 30));
+    text(`ASSIET ${tilt.toFixed(0)}°`, lx, ly + 4 * lh, 10, 'left', warn(tilt > 24 && near.alt < 30));
+    text(`PENTE  ${slope.toFixed(0)}° ${pad ? '▣PISTE' : ''}`, lx, ly + 5 * lh, 10, 'left', warn(slope > 17 && near.alt < 30));
+    text('POSE: V<7 ASS<24° PENTE<17°', lx, ly + 6 * lh, 8, 'left', 0.45);
+    if (speed > 7 && near.alt < 40 && vr < 0) text('TROP RAPIDE', W / 2, H * 0.3 + 36 * U, 12, 'center', 0.5 + 0.5 * Math.sin(time * 14));
   } else {
-    text(`DIST ${c.d.toFixed(0)}  V.REL ${c.relV.toFixed(1)} / ${c.vesc.toFixed(1)}`, W / 2, tY, 9, 'center', 0.7);
+    const r = w.relToTarget(s, st);
+    text(`CIBLE ${r.d.toFixed(0)}   V.REL ${r.relV.toFixed(1)}`, tx, ty, 10, 'center', 0.75);
   }
 
-  // tilt indicator / throttle
-  if (input.tiltSeen) {
-    const r = 26 * U, cx = m + r, cy = H - m - r;
-    const tv = input.tiltVector();
-    ctx.globalAlpha = 0.7;
-    ctx.strokeRect(cx - r, cy - r, 2 * r, 2 * r);
-    ctx.globalAlpha = 0.35;
-    ctx.strokeRect(cx - r * 0.12, cy - r * 0.18, r * 0.24, r * 0.36);
-    ctx.beginPath(); ctx.moveTo(cx - r, cy); ctx.lineTo(cx + r, cy); ctx.moveTo(cx, cy - r); ctx.lineTo(cx, cy + r); ctx.stroke();
-    ctx.globalAlpha = 1;
-    ctx.beginPath(); ctx.arc(cx + tv.r * r, cy - tv.p * r, 4, 0, TAU); ctx.stroke();
-    text('▲', cx, cy - r - 4, 8, 'center', 0.5);
-    // throttle bar
-    const bx = cx + r + 10 * U;
-    ctx.strokeRect(bx, cy - r, 6 * U, 2 * r);
-    const th = g.thrust;
-    ctx.fillRect(bx, th > 0 ? cy - th * r : cy, 6 * U, Math.abs(th) * r);
-  } else if (showPads()) {
-    for (const z of padZones()) {
-      const on = [...pads.values()].includes(z);
-      ctx.globalAlpha = on ? 1 : 0.55;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(z.x, z.y, z.r, 0, TAU); ctx.stroke();
-      const a = z.id === 'left' ? Math.PI : z.id === 'right' ? 0 : z.id === 'up' ? -Math.PI / 2 : Math.PI / 2;
-      ctx.save(); ctx.translate(z.x, z.y); ctx.rotate(a);
-      const q = z.r * 0.4;
-      ctx.beginPath(); ctx.moveTo(q, 0); ctx.lineTo(-q * 0.6, -q * 0.8); ctx.lineTo(-q * 0.6, q * 0.8); ctx.closePath(); ctx.stroke();
-      ctx.restore();
-      ctx.globalAlpha = 1;
-    }
-    text('POUSSEE', padZones()[2].x, padZones()[2].y - padZones()[2].r - 6, 8, 'center', 0.5);
-  }
-
-  // contextual messages
-  if (g.parked && !g.result) {
-    const msg = input.tiltSeen ? 'PENCHEZ EN AVANT POUR ALLUMER LE MOTEUR' : (matchMedia('(pointer: coarse)').matches ? 'POUSSEE ▲ POUR PARTIR' : '↑ POUSSEE  ↓ FREIN  ← → ROTATION');
-    text('ORBITE DE PARKING', W / 2, H * 0.72, 12, 'center', 0.6 + 0.4 * Math.sin(time * 4));
-    text(msg, W / 2, H * 0.72 + 16 * U, 10, 'center', 0.8);
-  }
+  drawControls(time);
 }
 
-// ---------------------------------------------------------------- screens
-function panel(x, y, w, h) {
-  ctx.globalAlpha = 0.92;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(x, y, w, h);
-  ctx.globalAlpha = 1;
-  ctx.fillStyle = '#fff';
+function drawControls(time) {
+  const g = game, { W, H, U } = V;
+  const m = 14 * U;
+  // throttle (gaz): vertical slider on the right, keeps its position
+  const tw = 46 * U, th = Math.min(H * 0.5, 210 * U), tx = W - m - tw, ty = H - m - th;
   ctx.lineWidth = 1.5;
-  ctx.strokeRect(x, y, w, h);
-  ctx.globalAlpha = 0.4;
-  ctx.strokeRect(x + 4, y + 4, w - 8, h - 8);
+  ctx.strokeRect(tx, ty, tw, th);
+  ctx.globalAlpha = 0.35;
+  for (const f of [0.25, 0.5, 0.75]) { ctx.beginPath(); ctx.moveTo(tx, ty + th * (1 - f)); ctx.lineTo(tx + tw * 0.3, ty + th * (1 - f)); ctx.stroke(); }
+  ctx.globalAlpha = 0.7;
+  const thr = input.throttle;
+  ctx.fillRect(tx + 4, ty + th * (1 - thr) + 2, tw - 8, Math.max(0, th * thr - 4));
   ctx.globalAlpha = 1;
+  ctx.beginPath(); ctx.moveTo(tx - 6 * U, ty + th * (1 - thr)); ctx.lineTo(tx + tw + 6 * U, ty + th * (1 - thr)); ctx.stroke();
+  text('GAZ', tx + tw / 2, ty - 22 * U, 9, 'center', 0.7);
+  text(`${Math.round(thr * 100)}%`, tx + tw / 2, ty - 8 * U, 11, 'center');
+  if (S.control !== 'tilt') {
+    const setT = (p) => { input.throttle = clamp(1 - (p.y - ty) / th, 0, 1); if (input.throttle < 0.04) input.throttle = 0; };
+    widget({ x: tx - 14 * U, y: ty - 6 * U, w: tw + 28 * U, h: th + 12 * U, down: setT, move: setT });
+    button('0', tx - 40 * U, H - m - 34 * U, 32 * U, 34 * U, () => { input.throttle = 0; }, { size: 12 });
+  }
+
+  // attitude (assiette): spring-back stick + hold modes
+  const sw = Math.min(190 * U, W * 0.3), sh = 44 * U, sx = m, sy = H - m - sh;
+  if (S.control !== 'tilt') {
+    ctx.strokeRect(sx, sy, sw, sh);
+    ctx.globalAlpha = 0.35;
+    ctx.beginPath(); ctx.moveTo(sx + sw / 2, sy + 6); ctx.lineTo(sx + sw / 2, sy + sh - 6); ctx.stroke();
+    text('◄', sx + 14 * U, sy + sh / 2 + 1, 12, 'center', 0.4, 'middle');
+    text('►', sx + sw - 14 * U, sy + sh / 2 + 1, 12, 'center', 0.4, 'middle');
+    ctx.globalAlpha = 1;
+    const kx = sx + sw / 2 + input.turn * (sw / 2 - 18 * U);
+    ctx.beginPath(); ctx.arc(kx, sy + sh / 2, 15 * U, 0, TAU); ctx.stroke();
+    ctx.beginPath(); ctx.arc(kx, sy + sh / 2, 4 * U, 0, TAU); ctx.stroke();
+    text('ASSIETTE', sx, sy - 44 * U, 9, 'left', 0.7);
+    let x0 = 0;
+    const setTurn = (p) => { input.touchTurn = clamp((p.x - x0) / (sw / 2 - 18 * U), -1, 1); };
+    widget({
+      x: sx, y: sy - 4 * U, w: sw, h: sh + 8 * U,
+      down: (p) => { x0 = p.x; input.touchTurn = 0; },
+      move: setTurn,
+      up: () => { input.touchTurn = 0; },
+    });
+  }
+  // SAS hold modes
+  const bw = (sw - 4 * 4 * U) / 5, by = sy - 38 * U;
+  SAS.forEach(([id, label], i) => button(label, sx + i * (bw + 4 * U), by, bw, 30 * U, () => { g.sas = id; }, { size: 7.5, active: g.sas === id }));
 }
 
+// ---------------------------------------------------------------- menus
 function drawTitle(time) {
+  const { W, H, U } = V;
   drawStarfield(time * 30, 0);
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
-  // animated slingshot vignette
-  const cx = W / 2, cy = H * 0.42, R = Math.min(W, H) * 0.22;
+  const cx = W / 2, cy = H * 0.45, R = Math.min(W, H) * 0.22;
   ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.arc(cx, cy, R * 0.28, 0, TAU); ctx.stroke();
   ctx.save(); ctx.setLineDash([2, 6]); ctx.lineDashOffset = -time * 20; ctx.globalAlpha = 0.7;
   ctx.beginPath();
   for (let i = -60; i <= 60; i++) {
-    const th = i / 60 * 2.3;
-    const r = R * 0.55 / (1 + 0.9 * Math.cos(th)) * 1.9;
+    const th = i / 60 * 2.3, r = R * 0.55 / (1 + 0.9 * Math.cos(th)) * 1.9;
     const x = cx + Math.cos(th + 0.6) * r, y = cy + Math.sin(th + 0.6) * r;
     if (i === -60) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   }
   ctx.stroke(); ctx.restore();
-  const th = ((time * 0.6) % 4.6) - 2.3;
-  const r = R * 0.55 / (1 + 0.9 * Math.cos(th)) * 1.9;
-  drawShip(cx + Math.cos(th + 0.6) * r, cy + Math.sin(th + 0.6) * r, th + 0.6 + Math.PI / 2 + 0.4, 0.5, 1);
-
-  ctx.font = font(54);
-  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
-  ctx.lineWidth = 1.6;
+  const th = ((time * 0.6) % 4.6) - 2.3, r = R * 0.55 / (1 + 0.9 * Math.cos(th)) * 1.9;
+  drawShip(cx + Math.cos(th + 0.6) * r, cy + Math.sin(th + 0.6) * r, th + 0.6 + Math.PI / 2 + 0.4, 0.5, 9 * U);
+  ctx.font = `bold ${Math.round(54 * U)}px "Courier New", monospace`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic'; ctx.lineWidth = 1.6;
   ctx.strokeText('FRONDE', W / 2, H * 0.2);
   text('PILOTAGE GRAVITATIONNEL', W / 2, H * 0.2 + 22 * U, 11, 'center', 0.8);
-  text('— TOUCHER POUR DEMARRER —', W / 2, H * 0.82, 13, 'center', 0.5 + 0.5 * Math.sin(time * 4));
-  text('TELEPHONE INCLINE = PILOTE • CLAVIER: FLECHES', W / 2, H * 0.82 + 20 * U, 9, 'center', 0.5);
-  onBackgroundTap = startFromTitle;
-  button('', 0, 0, W, H, startFromTitle, { alpha: 0 });
+  text('— TOUCHER POUR DEMARRER —', W / 2, H * 0.84, 13, 'center', 0.5 + 0.5 * Math.sin(time * 4));
+  text('PLANIFIEZ • DECOLLEZ • FRONDEZ • POSEZ-VOUS', W / 2, H * 0.84 + 20 * U, 9, 'center', 0.5);
+  button('', 0, 0, W, H, startFromTitle, { frame: false });
 }
 
 function drawSelect(time) {
+  const { W, H, U } = V;
   drawStarfield(time * 10, 0);
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
   text('SELECTION DE MISSION', W / 2, 34 * U, 16, 'center');
-  const n = LEVELS.length;
-  const cols = W > H ? 4 : 2;
-  const rows = Math.ceil(n / cols);
-  const gap = 12 * U;
-  const top = 56 * U, bottom = 64 * U;
+  const n = LEVELS.length, cols = W > H ? 4 : 2, rows = Math.ceil(n / cols);
+  const gap = 12 * U, top = 56 * U, bottom = 64 * U;
   const cw = Math.min(170 * U, (W - gap * (cols + 1)) / cols);
   const ch = Math.min(110 * U, (H - top - bottom - gap * (rows - 1)) / rows);
   const x0 = (W - (cw * cols + gap * (cols - 1))) / 2;
   LEVELS.forEach((L, i) => {
     const x = x0 + (i % cols) * (cw + gap), y = top + Math.floor(i / cols) * (ch + gap);
-    const open = unlocked(i);
-    const best = save.best[i];
+    const open = unlocked(i), best = save.best[i];
     button('', x, y, cw, ch, () => { if (open) startLevel(i); else { fx.glitch = 0.4; sfx.beep(110, 0.15, 'sawtooth'); } }, { alpha: open ? 1 : 0.35 });
-    ctx.globalAlpha = open ? 1 : 0.35;
     text(String(i + 1).padStart(2, '0'), x + 10 * U, y + 22 * U, 18, 'left', open ? 1 : 0.35);
     text(L.name, x + 10 * U, y + 40 * U, 10, 'left', open ? 0.9 : 0.35);
     if (!open) text('VERROUILLE', x + 10 * U, y + ch - 12 * U, 9, 'left', 0.35);
@@ -839,7 +602,6 @@ function drawSelect(time) {
       for (let k = 0; k < 3; k++) vecStar(x + 16 * U + k * 18 * U, y + ch - 18 * U, 6 * U, k < ns);
       if (best != null) text(`ΔV ${best}`, x + cw - 10 * U, y + ch - 13 * U, 9, 'right', 0.7);
     }
-    ctx.globalAlpha = 1;
   });
   const bw = 120 * U, bh = 32 * U;
   button('REGLAGES', W / 2 - bw - 6 * U, H - bh - 16 * U, bw, bh, () => { settingsBack = 'select'; state = 'settings'; });
@@ -847,155 +609,155 @@ function drawSelect(time) {
 }
 
 function drawSettings(time) {
-  ctx.globalAlpha = 0.9; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
+  const { W, H, U } = V;
+  ctx.globalAlpha = 0.92; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.globalAlpha = 1;
   drawStarfield(time * 6, 0);
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
-  text('REGLAGES', W / 2, 40 * U, 16, 'center');
+  text('REGLAGES', W / 2, 36 * U, 16, 'center');
+  const tilt = S.control === 'tilt';
   const rows = [
-    ['SENSIBILITE', ['DOUCE', 'NORMALE', 'VIVE'][S.sensitivity], () => { S.sensitivity = (S.sensitivity + 1) % 3; }],
-    ['INVERSER POUSSEE', S.invertThrust ? 'OUI' : 'NON', () => { S.invertThrust = !S.invertThrust; }],
-    ['INVERSER ROTATION', S.invertTurn ? 'OUI' : 'NON', () => { S.invertTurn = !S.invertTurn; }],
+    ['COMMANDES', tilt ? 'INCLINAISON' : 'TACTILE', () => { S.control = tilt ? 'touch' : 'tilt'; if (!tilt) input.enableTilt(); }],
+    ...(tilt ? [
+      ['SENSIBILITE', ['DOUCE', 'NORMALE', 'VIVE'][S.sensitivity], () => { S.sensitivity = (S.sensitivity + 1) % 3; }],
+      ['INVERSER GAZ', S.invertThrust ? 'OUI' : 'NON', () => { S.invertThrust = !S.invertThrust; }],
+      ['INVERSER ROTATION', S.invertTurn ? 'OUI' : 'NON', () => { S.invertTurn = !S.invertTurn; }],
+    ] : []),
+    ['COUPURE AUTO EN FIN DE MANOEUVRE', S.autoCut ? 'OUI' : 'NON', () => { S.autoCut = !S.autoCut; }],
     ['EFFET ECRAN', ['FORT', 'LEGER', 'AUCUN'][S.fx], () => { S.fx = (S.fx + 1) % 3; fx.glitch = 0.5; }],
     ['SON', S.sound ? 'OUI' : 'NON', () => { S.sound = !S.sound; sfx.setMuted(!S.sound); }],
-    ['COMMANDES TACTILES', S.forcePads ? 'TOUJOURS' : 'AUTO', () => { S.forcePads = !S.forcePads; }],
   ];
   const rh = Math.min(40 * U, (H - 150 * U) / rows.length);
   const w = Math.min(420 * U, W - 40 * U), x = (W - w) / 2;
   rows.forEach(([label, val, fn], i) => {
-    const y = 60 * U + i * rh;
+    const y = 56 * U + i * rh;
     text(label, x, y + rh / 2 + 4, 11, 'left', 0.85);
-    button(val, x + w - 130 * U, y + 4, 130 * U, rh - 8, () => { fn(); persist(); }, { size: 11 });
+    button(val, x + w - 150 * U, y + 4, 150 * U, rh - 8, () => { fn(); persist(); }, { size: 11 });
   });
   const bh = 32 * U;
   button('RETOUR', W / 2 - 70 * U, H - bh - 16 * U, 140 * U, bh, () => { state = settingsBack; });
-  if (input.tiltSeen) {
-    const tv = input.tiltVector();
-    text(`INCLINAISON  AV/AR ${tv.p.toFixed(2)}  G/D ${tv.r.toFixed(2)}`, W / 2, H - bh - 26 * U, 9, 'center', 0.6);
-  }
+  text('CLAVIER: ↑↓ GAZ  MAJ 100%  X COUPER  ←→ ASSIETTE  1-5 MODES  T TEMPS  V VUE  M PLAN', W / 2, H - bh - 28 * U, 8, 'center', 0.5);
 }
 
 function drawBrief(time) {
+  const { W, H, U } = V;
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
-  const w = Math.min(460 * U, W - 30 * U), h = Math.min(300 * U, H - 30 * U);
+  const w = Math.min(480 * U, W - 30 * U), h = Math.min(300 * U, H - 30 * U);
   const x = (W - w) / 2, y = (H - h) / 2;
   panel(x, y, w, h);
   const L = game.L;
-  text(`MISSION ${game.li + 1}`, x + 16 * U, y + 28 * U, 11, 'left', 0.7);
-  text(L.name, x + 16 * U, y + 50 * U, 18);
-  let yy = y + 74 * U;
+  text(`MISSION ${game.li + 1}`, x + 16 * U, y + 26 * U, 11, 'left', 0.7);
+  text(L.name, x + 16 * U, y + 48 * U, 18);
+  let yy = y + 72 * U;
   for (const line of wrap(L.hint, w - 32 * U, 11)) { text(line, x + 16 * U, yy, 11, 'left', 0.9); yy += 15 * U; }
   yy += 6 * U;
-  text(`RESERVOIR ΔV ${L.fuel}   PAR ★★★ ≤ ${L.par}`, x + 16 * U, yy, 10, 'left', 0.75); yy += 15 * U;
-  text('OBJECTIF: ENTRER DANS LE CERCLE CIBLE ASSEZ LENT', x + 16 * U, yy, 9, 'left', 0.6); yy += 13 * U;
-  text('POUR Y ETRE CAPTURE (V.REL < V.CAPT) 2,5 S.', x + 16 * U, yy, 9, 'left', 0.6); yy += 13 * U;
-  if (input.tiltSeen) text('TENEZ LE TELEPHONE EN POSITION NEUTRE PUIS PRET.', x + 16 * U, yy, 9, 'left', 0.85 + 0.15 * Math.sin(time * 5));
+  text(`RESERVOIR ΔV ${L.fuel}   ★★★ SI ΔV ≤ ${L.par}`, x + 16 * U, yy, 10, 'left', 0.8); yy += 16 * U;
+  for (const l of [
+    '1. PLAN DE VOL : FAITES DEFILER LE TEMPS, PLACEZ VOS POUSSEES.',
+    '2. VOL MANUEL : GAZ A DROITE, ASSIETTE A GAUCHE, MODE PLAN ◇.',
+    '3. POSE SUR LA CIBLE : LENT, DROIT, SUR UN TERRAIN PLAT.',
+  ]) { text(l, x + 16 * U, yy, 9, 'left', 0.65); yy += 13 * U; }
   const bh = 34 * U, bw = (w - 48 * U) / 2;
-  button('PRET', x + 16 * U, y + h - bh - 14 * U, bw, bh, beginFlight, { size: 13 });
+  button('PLANIFIER ▶', x + 16 * U, y + h - bh - 14 * U, bw, bh, () => openPlanner(false), { size: 13 });
   button('NIVEAUX', x + w - bw - 16 * U, y + h - bh - 14 * U, bw, bh, () => { state = 'select'; }, { size: 11 });
 }
 
 function drawPause() {
+  const { W, H, U } = V;
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
-  const w = Math.min(280 * U, W - 30 * U), items = [
+  const items = [
     ['REPRENDRE', () => { state = 'play'; }],
-    ['RECALIBRER', () => { state = 'calib'; calibTimer = 1.2; }],
+    ['PLAN DE VOL', () => openPlanner(true)],
     ['RECOMMENCER', () => startLevel(game.li)],
     ['REGLAGES', () => { settingsBack = 'pause'; state = 'settings'; }],
     ['NIVEAUX', () => { state = 'select'; sfx.engine(0); }],
   ];
-  const bh = 34 * U, gap = 8 * U;
-  const h = items.length * (bh + gap) + 50 * U;
+  const w = Math.min(280 * U, W - 30 * U), bh = 32 * U, gap = 7 * U;
+  const h = items.length * (bh + gap) + 48 * U;
   const x = (W - w) / 2, y = (H - h) / 2;
   panel(x, y, w, h);
-  text('PAUSE', W / 2, y + 28 * U, 14, 'center');
-  items.forEach(([l, fn], i) => button(l, x + 16 * U, y + 42 * U + i * (bh + gap), w - 32 * U, bh, fn, { size: 11 }));
+  text('PAUSE', W / 2, y + 26 * U, 14, 'center');
+  items.forEach(([l, fn], i) => button(l, x + 16 * U, y + 40 * U + i * (bh + gap), w - 32 * U, bh, fn, { size: 11 }));
 }
 
 function drawEnd(time) {
-  const g = game, r = g.result;
+  const g = game, r = g.result, { W, H, U } = V;
   if (g.endTimer < 1.1) return;
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
-  const w = Math.min(380 * U, W - 30 * U), h = Math.min(230 * U, H - 30 * U);
+  const w = Math.min(400 * U, W - 30 * U), h = Math.min(230 * U, H - 30 * U);
   const x = (W - w) / 2, y = (H - h) / 2;
   panel(x, y, w, h);
   text(r.ok ? 'MISSION REUSSIE' : 'ECHEC', W / 2, y + 32 * U, 18, 'center');
   text(r.reason, W / 2, y + 52 * U, 10, 'center', 0.75);
   if (r.ok) {
     for (let k = 0; k < 3; k++) vecStar(W / 2 + (k - 1) * 34 * U, y + 84 * U, 12 * U, k < r.stars);
-    text(`ΔV UTILISE ${r.dv.toFixed(1)}   PAR ${g.L.par}`, W / 2, y + 116 * U, 11, 'center', 0.9);
-    const best = save.best[g.li];
-    text(r.record ? 'NOUVEAU RECORD !' : `RECORD ΔV ${best}`, W / 2, y + 132 * U, 10, 'center', r.record ? 0.6 + 0.4 * Math.sin(time * 8) : 0.6);
-  } else {
-    text(`ΔV UTILISE ${r.dv.toFixed(1)}`, W / 2, y + 90 * U, 11, 'center', 0.8);
-  }
-  const bh = 34 * U, n = 3, gap = 8 * U, bw = (w - 32 * U - gap * (n - 1)) / n;
+    text(`ΔV UTILISE ${r.dv.toFixed(1)}   PAR ${g.L.par}   T+${fmtT(g.t)}`, W / 2, y + 116 * U, 11, 'center', 0.9);
+    text(r.record ? 'NOUVEAU RECORD !' : `RECORD ΔV ${save.best[g.li]}`, W / 2, y + 132 * U, 10, 'center', r.record ? 0.6 + 0.4 * Math.sin(time * 8) : 0.6);
+  } else text(`ΔV UTILISE ${r.dv.toFixed(1)}`, W / 2, y + 90 * U, 11, 'center', 0.8);
+  const bh = 34 * U, gap = 8 * U, bw = (w - 32 * U - gap * 2) / 3;
   const hasNext = r.ok && g.li + 1 < LEVELS.length;
-  const items = [
+  [
     ['REJOUER', () => startLevel(g.li)],
     [hasNext ? 'SUIVANT' : 'NIVEAUX', hasNext ? () => startLevel(g.li + 1) : () => { state = 'select'; }],
     ['MENU', () => { state = 'select'; }],
-  ];
-  items.forEach(([l, fn], i) => button(l, x + 16 * U + i * (bw + gap), y + h - bh - 14 * U, bw, bh, fn, { size: 10 }));
+  ].forEach(([l, fn], i) => button(l, x + 16 * U + i * (bw + gap), y + h - bh - 14 * U, bw, bh, fn, { size: 10 }));
 }
 
 // ---------------------------------------------------------------- main loop
 let last = performance.now(), clock = 0;
 function frame(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
-  last = now;
-  clock += dt;
-  buttons = [];
-  onBackgroundTap = null;
+  last = now; clock += dt;
+  uiBeginFrame();
+  const { W, H, U } = V;
 
-  if (state === 'play' || state === 'calib' || state === 'end') {
-    if (state === 'calib') {
-      calibTimer -= dt;
-      if (calibTimer <= 0) { input.calibrate(); state = 'play'; fx.glitch = 0.35; sfx.beep(660, 0.08); sfx.beep(990, 0.1, 'square', 0.15, 0.09); }
-    }
-    if (state === 'play') {
-      updateGame(dt);
-      if (game.result && game.endTimer > 0) state = 'end';
-    } else if (state === 'end') updateGame(dt);
+  if (state === 'calib') {
+    calibTimer -= dt;
+    if (calibTimer <= 0) { input.calibrate(); state = 'play'; fx.glitch = 0.35; sfx.beep(660, 0.08); }
   }
+  if (state === 'play') { updateFlight(dt); if (game.result && game.endTimer > 0) state = 'end'; }
+  else if (state === 'end') updateFlight(dt);
 
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   ctx.globalAlpha = 1;
-  ctx.fillStyle = '#000';
-  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
 
-  const inGame = ['play', 'pause', 'calib', 'end', 'brief'].includes(state) || (state === 'settings' && settingsBack === 'pause');
-  if (inGame && game) {
-    updateCamera(dt, state === 'brief');
-    drawWorld(clock);
-    if (state !== 'brief' && !(state === 'settings')) drawHUD(clock);
+  const flightView = ['play', 'pause', 'calib', 'end', 'brief'].includes(state) || (state === 'settings' && settingsBack === 'pause');
+  if (flightView && game) {
+    const { near, st } = updateCamera(dt, !game.camInit);
+    game.camInit = true;
+    drawFlightWorld(clock, near, st);
+    if (state === 'play' || state === 'calib') drawHUD(clock, near, st);
   }
   if (state === 'title') drawTitle(clock);
   else if (state === 'select') drawSelect(clock);
-  else if (state === 'settings') drawSettings(clock);
+  else if (state === 'settings') { uiBeginFrame(); drawSettings(clock); }
   else if (state === 'brief') drawBrief(clock);
-  else if (state === 'pause') { buttons = []; drawPause(); }
+  else if (state === 'plan' && planner) planner.draw(clock, dt);
+  else if (state === 'pause') { uiBeginFrame(); drawPause(); }
   else if (state === 'calib') {
     text('CALIBRATION', W / 2, H / 2 - 10 * U, 16, 'center', 0.6 + 0.4 * Math.sin(clock * 14));
-    text('GARDEZ LA POSITION NEUTRE', W / 2, H / 2 + 12 * U, 10, 'center', 0.8);
-  } else if (state === 'end') { buttons = []; drawEnd(clock); }
+    text("TENEZ LE TELEPHONE EN POSITION NEUTRE", W / 2, H / 2 + 12 * U, 10, 'center', 0.8);
+  } else if (state === 'end') { uiBeginFrame(); drawEnd(clock); }
 
   fx.glitch = Math.max(0, fx.glitch - dt * 1.2);
   fx.flash = Math.max(0, fx.flash - dt * 2);
   if (crt) {
     const amt = [1, 0.55, 0][S.fx];
-    crt.render({ time: clock, dt, amount: amt, glitch: fx.glitch * (S.fx < 2 ? 1 : 0), flash: fx.flash * 0.5, persistence: S.fx === 2 ? 0 : 0.78 });
+    crt.render({ time: clock, dt, amount: amt, glitch: S.fx < 2 ? fx.glitch : 0, flash: fx.flash * 0.5, persistence: S.fx === 2 ? 0 : 0.78 });
   }
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 
-// pause when hidden
 document.addEventListener('visibilitychange', () => { if (document.hidden) { pauseGame(); sfx.engine(0); } });
 
-// expose for debugging / automated tests
-window.__fronde = { get state() { return state; }, get game() { return game; }, startLevel, input, setState: (s) => { state = s; } };
+// debugging / automated tests
+window.__fronde = {
+  get state() { return state; }, get game() { return game; }, get planner() { return planner; },
+  startLevel, openPlanner, input, setState: (s) => { state = s; },
+};
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));

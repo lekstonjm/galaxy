@@ -1,0 +1,345 @@
+// Flight-plan editor: scrub time to see where everything will be, place time-stamped burns,
+// see the whole predicted trajectory (slingshots, arrival, landing site), then launch.
+import { THRUST_ACC } from './physics.js';
+import { simulatePlan, pendingNodes, dvLeft, pathAt, landingCost } from './plan.js';
+import {
+  V, TAU, clamp, fmtT, text, button, jog, panel, widget, ui, makeCam, toScreen, fromScreen,
+  drawSystem, drawPath, drawFlybys, drawPathEnd, drawShip, shipPx,
+} from './gfx.js';
+
+const DEG = Math.PI / 180;
+
+export class Planner {
+  /** game: { world, ship, t, plan, L, fuel, used }  — inFlight: editing during the mission. */
+  constructor(game, { inFlight, onLaunch, onMenu }) {
+    this.g = game;
+    this.inFlight = inFlight;
+    this.onLaunch = onLaunch;
+    this.onMenu = onMenu;
+    this.tau = game.t;
+    this.cam = makeCam();
+    this.dirty = true;
+    this.pred = null;
+    this.ptrs = new Map();
+    this.camFit = 'all';
+    if (!inFlight && game.plan.length === 0) this.addDefaultLaunch();
+    this.sel = pendingNodes(game.plan)[0] || null;
+    this.recompute();
+    this.fit('all', true);
+  }
+
+  get tMin() { return this.g.t; }
+
+  addDefaultLaunch() {
+    const w = this.g.world, L = this.g.L;
+    const b = w.bodies[L.start];
+    const vOrb = Math.sqrt(b.mass / b.r);
+    // lean toward the target
+    const st = w.states(0);
+    const site = L.startSite ?? -Math.PI / 2;
+    const tx = st[4 * w.target] - st[4 * L.start], ty = st[4 * w.target + 1] - st[4 * L.start + 1];
+    const cross = Math.cos(site) * ty - Math.sin(site) * tx;
+    this.g.plan.push({ t: 3, dv: Math.round(vOrb * 1.75), angle: Math.sign(cross || 1) * 50 * DEG, dvDone: 0, status: 'pending' });
+  }
+
+  recompute() {
+    const g = this.g;
+    const nodes = pendingNodes(g.plan);
+    this.pred = simulatePlan(g.world, g.ship, g.t, nodes, { horizon: 110, base: 1 / 15, maxSteps: 12000 });
+    this.dvPlan = nodes.reduce((a, n) => a + dvLeft(n), 0);
+    this.landCost = landingCost(this.pred, g.world);
+    this.dirty = false;
+  }
+
+  layout() {
+    const { W, H, U } = V;
+    if (W >= H) {
+      const pw = Math.min(240 * U, W * 0.38);
+      return { portrait: false, map: { x: 0, y: 0, w: W - pw, h: H }, panel: { x: W - pw, y: 0, w: pw, h: H }, tl: { x: 14 * U, y: H - 30 * U, w: W - pw - 28 * U } };
+    }
+    const ph = Math.min(360 * U, H * 0.5);
+    return { portrait: true, map: { x: 0, y: 0, w: W, h: H - ph }, panel: { x: 0, y: H - ph, w: W, h: ph }, tl: { x: 14 * U, y: H - ph - 30 * U, w: W - 28 * U } };
+  }
+
+  fit(what, instant = false) {
+    const g = this.g, w = g.world, lay = this.layout();
+    this.camFit = what;
+    let box;
+    if (what === 'all') { const b = w.bounds; box = [b.minX, b.minY, b.maxX, b.maxY]; }
+    else {
+      const k = what === 'target' ? w.target : g.L.start;
+      const st = w.states(what === 'target' && this.pred && this.pred.end ? this.pred.end.t : this.tau);
+      if (what === 'target' && this.pred && this.pred.end) this.tau = this.pred.end.t;
+      const b = w.bodies[k], r = b.rMax * 1.35;
+      box = [st[4 * k] - r, st[4 * k + 1] - r, st[4 * k] + r, st[4 * k + 1] + r];
+      this.follow = k;
+    }
+    if (what === 'all') this.follow = -1;
+    const s = Math.min(lay.map.w * 0.92 / (box[2] - box[0]), (lay.map.h - 50 * V.U) * 0.92 / (box[3] - box[1]));
+    this.camTarget = { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, s };
+    if (instant) Object.assign(this.cam, this.camTarget);
+  }
+
+  timelineMax() {
+    const p = this.pred;
+    const end = p ? Math.max(p.tEnd, p.end ? p.end.t : 0) : 0;
+    return Math.max(120, Math.ceil((Math.max(end, this.tMin + 40) + 15) / 30) * 30);
+  }
+
+  // ---------------------------------------------------------------- editing
+  nodeIndex() { return pendingNodes(this.g.plan).indexOf(this.sel); }
+  selectRel(d) {
+    const list = pendingNodes(this.g.plan).sort((a, b) => a.t - b.t);
+    if (!list.length) return;
+    const i = list.indexOf(this.sel);
+    this.sel = list[(i + d + list.length) % list.length];
+    this.tau = Math.max(this.sel.t, this.tMin);
+  }
+  addNode() {
+    const t = Math.max(this.tau, this.tMin + 1);
+    const n = { t: Math.round(t * 2) / 2, dv: 10, angle: 0, dvDone: 0, status: 'pending' };
+    this.g.plan.push(n);
+    this.sel = n; this.dirty = true;
+  }
+  deleteNode() {
+    if (!this.sel) return;
+    const i = this.g.plan.indexOf(this.sel);
+    if (i >= 0) this.g.plan.splice(i, 1);
+    this.sel = pendingNodes(this.g.plan)[0] || null; this.dirty = true;
+  }
+  edit(fn) { if (this.sel) { fn(this.sel); this.dirty = true; } }
+
+  // ---------------------------------------------------------------- input on the map
+  mapHandlers(lay) {
+    const self = this;
+    ui.background = {
+      down(p) { self.ptrs.set(p.id, { x: p.x, y: p.y, x0: p.x, y0: p.y }); self.pinch = null; },
+      move(p) {
+        const q = self.ptrs.get(p.id); if (!q) return;
+        const cam = self.cam;
+        if (self.ptrs.size >= 2) {
+          q.x = p.x; q.y = p.y;
+          const [a, b] = [...self.ptrs.values()];
+          const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+          if (self.pinch) {
+            const [wx, wy] = fromScreen(cam, self.pinch.mx, self.pinch.my);
+            cam.s = clamp(cam.s * d / self.pinch.d, 0.05, 40);
+            const [wx2, wy2] = fromScreen(cam, mx, my);
+            cam.x += wx - wx2; cam.y += wy - wy2;
+          }
+          self.pinch = { d, mx, my };
+        } else {
+          cam.x -= (p.x - q.x) / cam.s; cam.y -= (p.y - q.y) / cam.s;
+          q.x = p.x; q.y = p.y;
+        }
+        self.camTarget = null; self.follow = -1;
+      },
+      up(p) {
+        const q = self.ptrs.get(p.id);
+        self.ptrs.delete(p.id); self.pinch = null;
+        if (q && Math.hypot(p.x - q.x0, p.y - q.y0) < 8) self.tapMap(p.x, p.y);
+      },
+    };
+    ui.wheel = (e) => {
+      const cam = this.cam;
+      const [wx, wy] = fromScreen(cam, e.clientX, e.clientY);
+      cam.s = clamp(cam.s * Math.exp(-e.deltaY * 0.0015), 0.05, 40);
+      const [wx2, wy2] = fromScreen(cam, e.clientX, e.clientY);
+      cam.x += wx - wx2; cam.y += wy - wy2;
+      this.camTarget = null; this.follow = -1;
+    };
+  }
+
+  tapMap(x, y) {
+    if (!this.pred) return;
+    let best = null, bd = 26 * V.U;
+    for (const m of this.pred.marks) {
+      const [sx, sy] = toScreen(this.cam, m.x, m.y);
+      const d = Math.hypot(sx - x, sy - y);
+      if (d < bd) { bd = d; best = m.n; }
+    }
+    if (best) { this.sel = best; this.tau = Math.max(best.t, this.tMin); }
+  }
+
+  // ---------------------------------------------------------------- drawing
+  draw(time, dt) {
+    const g = this.g, w = g.world, { W, H, U } = V, c = V.ctx;
+    if (this.dirty) this.recompute();
+    const lay = this.layout();
+    const cam = this.cam;
+    cam.ox = (lay.map.x + lay.map.w / 2) - W / 2;
+    cam.oy = (lay.map.y + lay.map.h / 2) - H / 2 - 12 * U;
+    cam.rot = 0;
+    if (this.follow >= 0 && this.camTarget) {
+      const st = w.states(this.tau);
+      this.camTarget.x = st[4 * this.follow]; this.camTarget.y = st[4 * this.follow + 1];
+    }
+    if (this.camTarget) {
+      const k = Math.min(1, dt * 5);
+      cam.x += (this.camTarget.x - cam.x) * k; cam.y += (this.camTarget.y - cam.y) * k;
+      cam.s = Math.exp(Math.log(cam.s) + (Math.log(this.camTarget.s) - Math.log(cam.s)) * k);
+    }
+    this.mapHandlers(lay);
+
+    // ---- map
+    c.strokeStyle = '#fff'; c.fillStyle = '#fff';
+    drawSystem(w, this.tau, cam, time);
+    const p = this.pred;
+    drawPath(cam, p, { time });
+    drawFlybys(cam, p, w, time);
+    const endMsg = drawPathEnd(cam, p, w, this.tau);
+    // burn nodes: diamond + thrust arrow
+    for (const m of p.marks) {
+      const [x, y] = toScreen(cam, m.x, m.y);
+      const sel = m.n === this.sel;
+      const idx = g.plan.indexOf(m.n) + 1;
+      c.lineWidth = sel ? 2 : 1.3;
+      c.globalAlpha = sel ? 1 : 0.75;
+      const z = sel ? 7 : 5;
+      c.beginPath(); c.moveTo(x, y - z); c.lineTo(x + z, y); c.lineTo(x, y + z); c.lineTo(x - z, y); c.closePath(); c.stroke();
+      const L = clamp(dvLeft(m.n) * 0.7, 14, 60) * U;
+      const ax = x + Math.cos(m.heading) * L, ay = y + Math.sin(m.heading) * L;
+      c.beginPath(); c.moveTo(x, y); c.lineTo(ax, ay);
+      c.moveTo(ax, ay); c.lineTo(ax - Math.cos(m.heading - 0.4) * 7, ay - Math.sin(m.heading - 0.4) * 7);
+      c.moveTo(ax, ay); c.lineTo(ax - Math.cos(m.heading + 0.4) * 7, ay - Math.sin(m.heading + 0.4) * 7);
+      c.stroke();
+      text(`${idx}`, x - 10, y - 8, 10, 'right', sel ? 1 : 0.7);
+      c.globalAlpha = 1;
+    }
+    // ship at the preview time
+    {
+      const at = this.tau <= g.t ? { x: g.ship.x, y: g.ship.y } : pathAt(p, this.tau);
+      if (at) {
+        const [x, y] = toScreen(cam, at.x, at.y);
+        let a = g.ship.heading;
+        const i = p.times.findIndex((tt) => tt >= this.tau);
+        if (i > 0 && this.tau > g.t) a = Math.atan2(p.pts[2 * i + 1] - p.pts[2 * i - 1], p.pts[2 * i] - p.pts[2 * i - 2]);
+        drawShip(x, y, a, 0, shipPx(cam));
+      }
+    }
+    // header on the map
+    text('PLAN DE VOL', lay.map.x + 14 * U, 22 * U, 14, 'left');
+    text(`APERCU T+${fmtT(this.tau)}`, lay.map.x + 14 * U, 38 * U, 10, 'left', 0.8);
+    if (endMsg) text(endMsg, lay.map.x + 14 * U, 52 * U, 9, 'left', 0.6);
+    // view buttons
+    const bw = 62 * U, bh = 26 * U, bx = lay.map.x + lay.map.w - 3 * (bw + 6 * U) - 8 * U;
+    button('TOUT', bx, 10 * U, bw, bh, () => this.fit('all'), { size: 9, active: this.camFit === 'all' && this.camTarget });
+    button('ORIGINE', bx + bw + 6 * U, 10 * U, bw, bh, () => this.fit('start'), { size: 9 });
+    button('CIBLE', bx + 2 * (bw + 6 * U), 10 * U, bw, bh, () => this.fit('target'), { size: 9 });
+
+    this.drawTimeline(lay.tl, time);
+    this.drawPanel(lay.panel, time);
+  }
+
+  drawTimeline(tl, time) {
+    const c = V.ctx, U = V.U, g = this.g, p = this.pred;
+    const tmax = this.timelineMax();
+    const X = (t) => tl.x + clamp(t / tmax, 0, 1) * tl.w;
+    const T = (x) => clamp((x - tl.x) / tl.w, 0, 1) * tmax;
+    c.globalAlpha = 0.85; c.fillStyle = '#000'; c.fillRect(tl.x - 8 * U, tl.y - 26 * U, tl.w + 16 * U, 50 * U); c.globalAlpha = 1; c.fillStyle = '#fff';
+    c.lineWidth = 1.2;
+    c.beginPath(); c.moveTo(tl.x, tl.y); c.lineTo(tl.x + tl.w, tl.y); c.stroke();
+    for (let t = 0; t <= tmax; t += 10) {
+      const x = X(t), big = t % 30 === 0;
+      c.globalAlpha = big ? 0.8 : 0.4;
+      c.beginPath(); c.moveTo(x, tl.y); c.lineTo(x, tl.y + (big ? 7 : 4) * U); c.stroke();
+      if (big) text(fmtT(t), x, tl.y + 17 * U, 8, 'center', 0.6);
+    }
+    c.globalAlpha = 1;
+    // past (in flight)
+    if (g.t > 0) { c.globalAlpha = 0.3; c.fillRect(tl.x, tl.y - 2, X(g.t) - tl.x, 4); c.globalAlpha = 1; }
+    // arrival marker
+    const arr = p.end ? p.end.t : p.closest.d < g.world.captureR * 2 ? p.closest.t : null;
+    if (arr != null) {
+      const x = X(arr);
+      c.beginPath(); c.arc(x, tl.y, 4, 0, TAU); c.stroke();
+      text('ARRIVEE', x, tl.y - 8 * U, 8, 'center', 0.7);
+    }
+    // nodes
+    const nodes = pendingNodes(g.plan);
+    for (const n of nodes) {
+      const x = X(n.t), sel = n === this.sel, y = tl.y - 6 * U;
+      c.globalAlpha = sel ? 1 : 0.7; c.lineWidth = sel ? 2 : 1.3;
+      c.beginPath(); c.moveTo(x, y + 5 * U); c.lineTo(x - 5 * U, y - 4 * U); c.lineTo(x + 5 * U, y - 4 * U); c.closePath(); c.stroke();
+      const dur = dvLeft(n) / THRUST_ACC;
+      c.fillRect(x, tl.y - 1.5, Math.max(2, X(n.t + dur) - x), 3);
+      text(`${g.plan.indexOf(n) + 1}`, x, y - 7 * U, 9, 'center', sel ? 1 : 0.7);
+      c.globalAlpha = 1;
+    }
+    // preview cursor
+    const xc = X(this.tau);
+    c.lineWidth = 1.5;
+    c.beginPath(); c.moveTo(xc, tl.y - 16 * U); c.lineTo(xc, tl.y + 8 * U); c.stroke();
+    c.beginPath(); c.moveTo(xc - 5 * U, tl.y - 20 * U); c.lineTo(xc + 5 * U, tl.y - 20 * U); c.lineTo(xc, tl.y - 15 * U); c.closePath(); c.fill();
+    // interaction
+    let drag = null, lastX = 0;
+    widget({
+      x: tl.x - 8 * U, y: tl.y - 26 * U, w: tl.w + 16 * U, h: 50 * U,
+      down: (pt) => {
+        lastX = pt.x;
+        drag = null;
+        for (const n of nodes) if (Math.abs(X(n.t) - pt.x) < 12 * U && pt.y < tl.y + 2 * U) { drag = n; this.sel = n; break; }
+        if (!drag) this.tau = Math.max(0, T(pt.x));
+        else this.tau = Math.max(drag.t, this.tMin);
+      },
+      move: (pt) => {
+        if (drag) {
+          drag.t = clamp(drag.t + (pt.x - lastX) * tmax / tl.w, this.tMin, tmax);
+          this.tau = drag.t; this.dirty = true;
+        } else this.tau = Math.max(0, T(pt.x));
+        lastX = pt.x;
+      },
+    });
+  }
+
+  drawPanel(pa, time) {
+    const { U } = V, g = this.g;
+    panel(pa.x, pa.y, pa.w, pa.h, 0.92);
+    const x = pa.x + 12 * U, w = pa.w - 24 * U;
+    let y = pa.y + 22 * U;
+    const total = this.dvPlan + (isFinite(this.landCost) ? this.landCost : 0);
+    text(`ΔV PLAN ${this.dvPlan.toFixed(0)}`, x, y, 11, 'left');
+    text(`RESERVOIR ${Math.max(0, g.fuel - g.used).toFixed(0)}`, x + w, y, 9, 'right', 0.7);
+    y += 15 * U;
+    text(isFinite(this.landCost) ? `+ POSE ≈${this.landCost.toFixed(0)} = ${total.toFixed(0)}` : '+ POSE ? CIBLE MANQUEE', x, y, 9, 'left', isFinite(this.landCost) ? 0.8 : 0.5 + 0.4 * Math.sin(time * 6));
+    text(`PAR ${g.L.par}`, x + w, y, 9, 'right', 0.7);
+    y += 12 * U;
+
+    const nodes = pendingNodes(g.plan).sort((a, b) => a.t - b.t);
+    const n = this.sel;
+    const rowH = 24 * U;
+    // node selector
+    button('◄', x, y, rowH * 1.3, rowH, () => this.selectRel(-1), { size: 11 });
+    button('►', x + w - rowH * 1.3, y, rowH * 1.3, rowH, () => this.selectRel(1), { size: 11 });
+    text(n ? `MANOEUVRE ${g.plan.indexOf(n) + 1}/${g.plan.length}` : 'AUCUNE MANOEUVRE', x + w / 2, y + rowH / 2 + 1, 10, 'center', 1, 'middle');
+    y += rowH + 22 * U;
+    if (n) {
+      const tmax = this.timelineMax();
+      jog('HEURE', `T+${fmtT(n.t)}.${Math.floor((n.t % 1) * 10)}`, x, y, w, rowH, n.t / tmax,
+        (d) => this.edit((q) => { q.t = clamp(Math.round((q.t + d) * 10) / 10, this.tMin, tmax); this.tau = q.t; }), 0.08, 0.5);
+      y += rowH + 22 * U;
+      jog('ΔV', `${n.dv.toFixed(1)}  ${(n.dv / THRUST_ACC).toFixed(1)}S`, x, y, w, rowH, n.dv / g.fuel,
+        (d) => this.edit((q) => { q.dv = clamp(Math.round((q.dv + d) * 10) / 10, Math.max(0, q.dvDone || 0), g.fuel); }), 0.12, 1);
+      y += rowH + 22 * U;
+      const deg = Math.round(n.angle / DEG);
+      const ref = n.frame === 'prograde' ? 'PROGRADE' : 'VERTICALE';
+      jog(`ANGLE / ${ref}`, `${deg > 0 ? '+' : ''}${deg}°`, x, y, w, rowH, (n.angle + Math.PI) / TAU,
+        (d) => this.edit((q) => { let a = q.angle + d * DEG; a = ((a + Math.PI) % TAU + TAU) % TAU - Math.PI; q.angle = Math.round(a / DEG) * DEG; }), 0.6, 5);
+      y += rowH + 6 * U;
+      const qb = (w - 18 * U) / 4;
+      [[0, '0°'], [-90, '-90°'], [90, '+90°'], [180, '180°']].forEach(([a, l], i) =>
+        button(l, x + i * (qb + 6 * U), y, qb, rowH * 0.85, () => this.edit((q) => { q.angle = a * DEG; }), { size: 9, active: Math.round(n.angle / DEG) === a || (a === 180 && Math.round(n.angle / DEG) === -180) }));
+      y += rowH + 8 * U;
+    }
+    const hb = (w - 8 * U) / 2;
+    button('+ AJOUTER', x, y, hb, rowH, () => this.addNode(), { size: 9 });
+    button('SUPPRIMER', x + hb + 8 * U, y, hb, rowH, () => this.deleteNode(), { size: 9, alpha: n ? 1 : 0.4 });
+    // bottom: launch / menu
+    const bh = 34 * U, by = pa.y + pa.h - bh - 12 * U;
+    if (pa.w > pa.h) {
+      // portrait: side by side already fine
+    }
+    button(this.inFlight ? 'REPRENDRE ▶' : 'LANCER ▶', x, by, w * 0.64, bh, () => this.onLaunch(this.pred), { size: 13 });
+    button('MENU', x + w * 0.68, by, w * 0.32, bh, () => this.onMenu(), { size: 10 });
+  }
+}

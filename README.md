@@ -16,33 +16,47 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
 (plein écran, paysage, hors-ligne). Le capteur d'orientation exige HTTPS sur téléphone
 (GitHub Pages, Netlify… ou un tunnel).
 
-## Commandes (3C)
+## Déroulé d'une mission
 
-| Action | Téléphone (inclinaison) | Clavier | Tactile (sans gyroscope) |
-|---|---|---|---|
-| Accélérer dans le sens du module | pencher **en avant** | ↑ / W / Z | ▲ |
-| Freiner (rétro-poussée) | pencher **en arrière** | ↓ / S | ▼ |
-| Tourner | incliner / tourner le téléphone à gauche / droite | ← → | ◄ ► |
-| Poussée fine | (réponse progressive) | Maj + flèche | |
-| Recalibrer la position neutre | bouton CAL | C | |
-| Accélérer le temps ×1/×2/×4/×8 | bouton X1 | T | |
-| Pause / Recommencer | bouton II | Échap / R | |
+1. **Plan de vol** (avant le lancement, et à tout moment en vol via le bouton PLAN) :
+   - la **frise du temps** en bas fait défiler l'aperçu : planètes et lunes se placent là où elles
+     seront à cet instant, le module aussi (sur la trajectoire prévue) ;
+   - chaque **manœuvre** est horodatée (T+), avec un ΔV et un angle. Au sol l'angle se mesure depuis
+     la verticale, en vol depuis le prograde (sens de la vitesse par rapport à l'astre dominant) ;
+   - la trajectoire complète est prédite en pointillés (poussées en trait plein) avec les
+     **frondes** (`FRONDE +4.2` : vitesse gagnée au passage d'un astre en mouvement), l'arrivée et
+     le point de contact sur la cible (piste / hors piste / pente) ;
+   - TOUT / ORIGINE / CIBLE recadrent la vue ; CIBLE zoome sur la cible à l'heure d'arrivée pour
+     repérer les pistes. Glisser = déplacer, pincer / molette = zoomer.
+2. **Vol manuel** : le décollage se fait depuis le sol. Le mode d'attitude PLAN ◇ oriente le module
+   pour la manœuvre en cours ; un compte à rebours bipe à T-3, T-2, T-1. Mettez les gaz au top,
+   la **coupure auto** arrête le moteur quand le ΔV prévu est atteint (désactivable).
+   Le plan reste affiché en tirets longs avec un repère PLAN : là où vous devriez être.
+   Les pointillés courts montrent la trajectoire balistique réelle.
+3. **Atterrissage à la main** : près du sol la caméra zoome et pivote (le haut = la verticale
+   locale). Altitude, vitesses verticale et horizontale, assiette, pente et piste s'affichent à
+   gauche. Pour se poser : vitesse < 7, assiette < 24°, pente < 17°. Moteur coupé 1,5 s sur la
+   cible = mission réussie.
 
-La position neutre est capturée au moment de « PRÊT » : tenez le téléphone comme vous voulez.
-La direction est calculée à partir du vecteur gravité (pas des angles d'Euler) : elle fonctionne
-téléphone à plat, incliné ou tenu comme un volant, en portrait comme en paysage. Les axes peuvent
-être inversés et la sensibilité réglée dans RÉGLAGES.
+## Commandes
 
-## Règles
+| Action | Tactile | Clavier |
+|---|---|---|
+| Gaz (reste en position) | glissière verticale à droite, bouton 0 = couper | ↑ / ↓, Maj = 100 %, X = couper |
+| Assiette (rotation) | manche horizontal à gauche (revient au centre) | ← / → |
+| Maintien d'attitude | LIBRE · PRO · RETRO · VERT · PLAN | 1 à 5 |
+| Accélérer le temps ×1/×2/×4/×8 | bouton X1 (repasse à ×1 avant une manœuvre ou près du sol) | T |
+| Vue AUTO / PROCHE / LARGE | bouton VUE | V |
+| Plan de vol en vol | bouton PLAN | M |
+| Pause / Recommencer | bouton II | Échap / R |
 
-- Le module démarre sur une **orbite de parking verrouillée** : le temps s'écoule (les planètes
-  tournent) jusqu'au premier allumage moteur. Choisir le bon moment de départ, c'est la clé.
-- **Lignes de fronde** : la trajectoire balistique prédite est affichée en pointillés (70 s). Pour
-  chaque survol, un fantôme pointillé montre où sera la planète au moment du passage, avec le gain
-  de vitesse obtenu (`FRONDE +4.2`). La fin de trajectoire indique `IMPACT` ou `CAPTURE`.
-- **Victoire** : rester 2,5 s dans le cercle cible en étant gravitationnellement lié à la planète
-  (V.REL < V.CAPT), ou s'y poser doucement.
-- **Étoiles** : ★★★ si Δv ≤ par, ★★ si ≤ 2×par, ★ sinon.
+L'inclinaison du téléphone reste disponible dans RÉGLAGES (pencher en avant = gaz, incliner
+gauche/droite = rotation).
+
+## Étoiles
+
+★★★ si ΔV ≤ par, ★★ si ≤ 1,6 × par, ★ sinon. Le par vaut environ 1,25 × l'optimum trouvé par le
+solveur (`tools/solve.mjs`) + 5.
 
 ## Direction artistique
 
@@ -56,13 +70,16 @@ rafraîchissement, bandes de glitch, distorsion en barillet et vignetage. Intens
 
 ```
 index.html, manifest.webmanifest, sw.js   PWA (hors-ligne, installable)
-src/physics.js   gravité n-corps, corps sur rails (orbites képlériennes), intégrateur Verlet adaptatif
+src/physics.js   gravité n-corps, corps sur rails, relief procédural + pistes, contact sol, Verlet adaptatif
+src/plan.js      manœuvres horodatées et prédicteur de plan de vol (partagé jeu / éditeur / solveur)
+src/editor.js    éditeur de plan de vol (frise du temps, manœuvres, zoom sur les sites)
+src/gfx.js       dessin vectoriel, caméra, mini-UI tactile
 src/levels.js    8 missions
-src/input.js     inclinaison / clavier / tactile
+src/input.js     gaz / assiette (tactile, clavier, inclinaison en option)
 src/crt.js       post-traitement WebGL
 src/audio.js     sons synthétisés (WebAudio)
 src/main.js      boucle de jeu, caméra, prédiction, HUD, menus
-tools/solve.mjs  solveur brute-force : trouve le Δv minimal de chaque niveau (sert à fixer le par)
+tools/solve.mjs  solveur : cherche le plan (1 ou 2 poussées) + pose le moins coûteux de chaque niveau
 tools/icons.mjs  génère les icônes PNG à partir de icons/icon.svg
 ```
 

@@ -1,7 +1,7 @@
 // Flight-plan editor: scrub time to see where everything will be, place time-stamped burns,
 // see the whole predicted trajectory (slingshots, arrival, landing site), then launch.
 import { THRUST_ACC } from './physics.js';
-import { simulatePlan, pendingNodes, dvLeft, pathAt, landingCost } from './plan.js';
+import { simulatePlan, pendingNodes, dvLeft, pathAt, landingCost, searchPlan } from './plan.js';
 import {
   V, TAU, clamp, fmtT, text, button, jog, panel, widget, ui, makeCam, toScreen, fromScreen,
   drawSystem, drawPath, drawFlybys, drawPathEnd, drawShip, shipPx, drawSite, siteGap,
@@ -12,11 +12,13 @@ const DEG = Math.PI / 180;
 
 export class Planner {
   /** game: { world, ship, t, plan, L, fuel, used }  — inFlight: editing during the mission. */
-  constructor(game, { inFlight, onLaunch, onMenu }) {
+  constructor(game, { inFlight, onLaunch, onMenu, onAutoChange, onSearchDone }) {
     this.g = game;
     this.inFlight = inFlight;
     this.onLaunch = onLaunch;
     this.onMenu = onMenu;
+    this.onAutoChange = onAutoChange;
+    this.onSearchDone = onSearchDone;
     this.tau = game.t;
     this.cam = makeCam();
     this.dirty = true;
@@ -55,6 +57,36 @@ export class Planner {
     const tx = st[4 * w.target] - st[4 * L.start], ty = st[4 * w.target + 1] - st[4 * L.start + 1];
     const cross = Math.cos(site) * ty - Math.sin(site) * tx;
     this.g.plan.push({ t: 3, dv: Math.round(vOrb * 1.75), angle: Math.sign(cross || 1) * 50 * DEG, dvDone: 0, status: 'pending' });
+  }
+
+  /** Start the automatic plan search (spread over frames). */
+  startSearch() {
+    const g = this.g;
+    this.search = searchPlan(g.world, g.ship, g.t);
+    this.searchProgress = 0;
+  }
+
+  stepSearch() {
+    if (!this.search) return;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 22) {
+      const r = this.search.next();
+      if (r.done) {
+        this.search = null;
+        const g = this.g;
+        if (!r.value) { this.searchMsg = 'AUCUNE SOLUTION TROUVEE'; return; }
+        // replace the pending maneuvers by the computed ones
+        for (const n of pendingNodes(g.plan)) g.plan.splice(g.plan.indexOf(n), 1);
+        g.plan.push(...r.value.nodes);
+        this.sel = r.value.nodes[0];
+        this.tau = this.sel.t;
+        this.dirty = true;
+        this.searchMsg = `PLAN CALCULE — ΔV ESTIME ${r.value.cost.toFixed(0)}`;
+        this.onSearchDone && this.onSearchDone();
+        return;
+      }
+      this.searchProgress = r.value;
+    }
   }
 
   recompute() {
@@ -190,6 +222,7 @@ export class Planner {
   // ---------------------------------------------------------------- drawing
   draw(time, dt) {
     const g = this.g, w = g.world, { W, H, U } = V, c = V.ctx;
+    this.stepSearch();
     if (this.dirty) this.recompute();
     const lay = this.layout();
     const cam = this.cam;
@@ -251,6 +284,7 @@ export class Planner {
     text('PLAN DE VOL', lay.map.x + 14 * U, 22 * U, 14, 'left');
     text(`APERCU T+${fmtT(this.tau)}`, lay.map.x + 14 * U, 38 * U, 10, 'left', 0.8);
     if (endMsg) text(endMsg, lay.map.x + 14 * U, 52 * U, 9, 'left', 0.6);
+    if (this.searchMsg) text(this.searchMsg, lay.map.x + 14 * U, 80 * U, 9, 'left', 0.85);
     {
       const e = p.end;
       const gap = e && e.k === w.target ? siteGap(w, e.th) : null;
@@ -372,11 +406,20 @@ export class Planner {
         button(l, x + i * (qb + 6 * U), y, qb, rowH * 0.85, () => this.edit((q) => { q.angle = a * DEG; }), { size: 9, active: Math.round(n.angle / DEG) === a || (a === 180 && Math.round(n.angle / DEG) === -180) }));
       y += rowH + 8 * U;
     }
-    const hb = (w - 8 * U) / 2;
-    button('+ AJOUTER', x, y, hb, rowH, () => this.addNode(), { size: 9 });
-    button('SUPPRIMER', x + hb + 8 * U, y, hb, rowH, () => this.deleteNode(), { size: 9, alpha: n ? 1 : 0.4 });
+    const hb = (w - 12 * U) / 3;
+    button('+ AJOUT', x, y, hb, rowH, () => this.addNode(), { size: 8 });
+    button('SUPPR.', x + hb + 6 * U, y, hb, rowH, () => this.deleteNode(), { size: 8, alpha: n ? 1 : 0.4 });
+    if (this.search) {
+      const k = this.searchProgress || 0;
+      const bx = x + 2 * (hb + 6 * U);
+      button(`CALCUL ${Math.round(k * 100)}%`, bx, y, hb, rowH, () => { this.search = null; }, { size: 8, active: true });
+      V.ctx.globalAlpha = 0.35; V.ctx.fillRect(bx, y + rowH - 4 * U, hb * k, 3 * U); V.ctx.globalAlpha = 1;
+    } else button('CALCUL AUTO', x + 2 * (hb + 6 * U), y, hb, rowH, () => this.startSearch(), { size: 8 });
     y += rowH + 8 * U;
-    button(g.auto ? 'PILOTE AUTO : OUI' : 'PILOTE AUTO : NON', x, y, w, rowH, () => { g.auto = !g.auto; this.onAutoChange && this.onAutoChange(g.auto); }, { size: 9, active: g.auto });
+    const mode = !g.auto ? 'manual' : g.autoFull ? 'full' : 'plan';
+    const label = { manual: 'PILOTE : MANUEL', plan: 'PILOTE : AUTO PLAN, POSE MANUELLE', full: 'PILOTE : AUTO TOTAL (DEBUTANT)' }[mode];
+    const nextMode = { manual: 'plan', plan: 'full', full: 'manual' }[mode];
+    button(label, x, y, w, rowH, () => this.onAutoChange && this.onAutoChange(nextMode), { size: 8, active: g.auto });
     // bottom: launch / menu
     const bh = 34 * U, by = pa.y + pa.h - bh - 12 * U;
     button(this.inFlight ? 'REPRENDRE ▶' : 'LANCER ▶', x, by, w * 0.64, bh, () => this.onLaunch(this.pred), { size: 13 });

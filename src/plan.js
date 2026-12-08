@@ -170,3 +170,85 @@ export function landingCost(pred, world) {
   if (pred.closest.d < world.bodies[world.target].r * 8) return pred.closest.vSurf * 1.1 + 3;
   return Infinity;
 }
+
+/**
+ * Automatic flight planning (beginner help): random search + local refinement over one- or
+ * two-burn plans, scored as planned Δv + estimated landing Δv + distance to the landing site.
+ * A generator: yields progress in [0,1] so the caller can spread the work over frames,
+ * and returns { nodes, cost } (or null if nothing reaches the target).
+ */
+export function* searchPlan(world, s0, t0, { iters = 1600 } = {}) {
+  const landed = s0.landed >= 0;
+  const st = world.states(t0, new Float64Array(world.bodies.length * 4));
+  const ref = landed ? s0.landed : dominantBody(world, st, s0.x, s0.y);
+  const rb = world.bodies[ref];
+  const vOrb = Math.sqrt(rb.mass / rb.r);
+  const rnd = (a, b) => a + Math.random() * (b - a);
+  const tb = world.bodies[world.target];
+  const toNodes = (p) => {
+    const n = [{ t: p.t1, dv: p.dv1, angle: p.a1, dvDone: 0, status: 'pending' }];
+    if (p.dv2 > 0.5) n.push({ t: p.t1 + p.dt2, dv: p.dv2, angle: p.a2, dvDone: 0, status: 'pending' });
+    return n;
+  };
+  const score = (p, base = 1 / 12) => {
+    const pred = simulatePlan(world, s0, t0, toNodes(p), { horizon: 80, base, maxSteps: base < 1 / 20 ? 40000 : 7000 });
+    const land = landingCost(pred, world);
+    if (!isFinite(land)) return Infinity;
+    let gap = 12;
+    const e = pred.end;
+    if (e && e.k === world.target && world.siteTheta != null) {
+      const d = Math.atan2(Math.sin(e.th - world.siteTheta), Math.cos(e.th - world.siteTheta));
+      gap = Math.abs(d) * tb.r * 0.12;
+    }
+    return p.dv1 + (p.dv2 > 0.5 ? p.dv2 : 0) + land + gap;
+  };
+  const sample = () => ({
+    t1: t0 + (landed ? rnd(0.5, 45) : rnd(1, 40)),
+    a1: landed ? rnd(-1.3, 1.3) : rnd(-Math.PI, Math.PI),
+    dv1: landed ? rnd(0.8, 2.2) * vOrb : rnd(1, 50),
+    dt2: rnd(2, 50), a2: rnd(-Math.PI, Math.PI), dv2: Math.random() < 0.4 ? rnd(1, 30) : 0,
+  });
+  let best = null, bestC = Infinity;
+  const top = []; // best coarse candidates, re-checked at flight resolution at the end
+  const keep = (p, c) => {
+    if (!isFinite(c)) return;
+    top.push({ p, c }); top.sort((a, b) => a.c - b.c); if (top.length > 10) top.pop();
+  };
+  const nRand = Math.round(iters * 0.6);
+  for (let i = 0; i < iters; i++) {
+    let p;
+    if (i < nRand || !best) p = sample();
+    else {
+      const k = 1 - (i - nRand) / (iters - nRand + 1);
+      p = {
+        t1: Math.max(t0 + 0.5, best.t1 + rnd(-3, 3) * k), a1: best.a1 + rnd(-0.2, 0.2) * k,
+        dv1: Math.max(1, best.dv1 + rnd(-5, 5) * k), dt2: Math.max(0.5, best.dt2 + rnd(-4, 4) * k),
+        a2: best.a2 + rnd(-0.3, 0.3) * k, dv2: best.dv2 > 0.5 ? Math.max(0, best.dv2 + rnd(-3, 3) * k) : 0,
+      };
+    }
+    const c = score(p);
+    keep(p, c);
+    if (c < bestC) { bestC = c; best = p; }
+    if (i % 8 === 7) yield 0.9 * i / iters;
+  }
+  // the coarse step drifts from the real flight: re-score the finalists finely, then polish
+  best = null; bestC = Infinity;
+  for (let j = 0; j < top.length; j++) {
+    const c = score(top[j].p, 1 / 60);
+    if (c < bestC) { bestC = c; best = top[j].p; }
+    yield 0.9 + 0.05 * j / top.length;
+  }
+  if (!best) return null;
+  for (let i = 0; i < 60; i++) {
+    const k = 1 - i / 60;
+    const p = {
+      ...best, t1: Math.max(t0 + 0.5, best.t1 + rnd(-0.5, 0.5) * k), a1: best.a1 + rnd(-0.03, 0.03) * k,
+      dv1: Math.max(1, best.dv1 + rnd(-1, 1) * k), dv2: best.dv2 > 0.5 ? Math.max(0, best.dv2 + rnd(-1, 1) * k) : 0,
+    };
+    const c = score(p, 1 / 60);
+    if (c < bestC) { bestC = c; best = p; }
+    if (i % 4 === 3) yield 0.95 + 0.05 * i / 60;
+  }
+  const nodes = toNodes(best).map((n) => ({ ...n, t: Math.round(n.t * 100) / 100, dv: Math.round(n.dv * 100) / 100, angle: Math.round(n.angle * 1e4) / 1e4 }));
+  return { nodes, cost: bestC };
+}

@@ -34,8 +34,14 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
      sol de la cible le place ailleurs (il s'aimante aux pistes proches). Le plan indique l'écart
      entre le point d'arrivée prévu et le site ; en vol, le site reste affiché et le bilan dit à
      quelle distance du site vous vous êtes posé.
-2. **Vol** — deux façons d'exécuter le plan :
-   - **pilote automatique** (par défaut, bouton PILOTE AUTO dans le plan, AUTO en vol) : il oriente
+   - **CALCUL AUTO** : le jeu cherche lui-même un plan (1 ou 2 manœuvres) qui minimise le ΔV total
+     (plan + alunissage estimé) en visant le site. Vous pouvez ensuite le retoucher.
+2. **Vol** — le bouton PILOTE du plan choisit entre trois modes :
+   - **AUTO TOTAL (débutant)** : le pilote automatique exécute le plan, surveille la trajectoire
+     (si un survol chaotique la fait dévier, il calcule et exécute une correction) puis pose le
+     module tout seul : freinage tardif, vol stationnaire jusqu'à la piste la moins coûteuse (le site
+     de préférence), descente verticale. Sans plan, AUTO en vol lance directement l'alunissage auto ;
+   - **AUTO PLAN, POSE MANUELLE** (bouton AUTO en vol) : il oriente
      le module, allume pile à l'heure et coupe au ΔV prévu, exactement comme la prédiction. Toucher
      les gaz ou le manche le désengage. Une fois la dernière manœuvre faite, il rend la main pour
      l'alunissage (moteur coupé, mode RETRO) ;
@@ -48,6 +54,8 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
    locale). Altitude, vitesses verticale et horizontale, assiette, pente et piste s'affichent à
    gauche. Pour se poser : vitesse < 7, assiette < 24°, pente < 17°. Moteur coupé 1,5 s sur la
    cible = mission réussie.
+   Le mode RETRO garde le module près de la verticale à basse altitude (± 70°) et ne se retourne
+   plus quand la vitesse s'annule : il garde alors le module droit.
 
 ## Commandes
 

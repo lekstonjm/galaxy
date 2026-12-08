@@ -1,10 +1,11 @@
-import { World, THRUST_ACC, TURN_RATE, GROUND_TILT, LEG_H, terrainSlope, padAt, wrapPi } from './physics.js';
+import { World, THRUST_ACC, TURN_RATE, GROUND_TILT, LEG_H, terrainSlope, terrainR, padAt, wrapPi, gravity } from './physics.js';
 import { LEVELS } from './levels.js';
 import { Input } from './input.js';
 import { CRT } from './crt.js';
 import { Sfx } from './audio.js';
-import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft } from './plan.js';
+import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft, landingCost, searchPlan } from './plan.js';
 import { Planner } from './editor.js';
+import { landingControl } from './autoland.js';
 import {
   V, TAU, clamp, lerp, fmtT, text, wrap, button, panel, widget, ui, uiBeginFrame, attachUI, setClickSound, setTickSound,
   vecStar, makeCam, toScreen, drawShip, shipPx, drawSystem, drawPath, drawFlybys, drawPathEnd, drawSite, siteGap,
@@ -13,7 +14,7 @@ import {
 // ---------------------------------------------------------------- persistence
 const SAVE_KEY = 'fronde.v2';
 const save = (() => {
-  const def = { best: {}, settings: { control: 'touch', autoCut: true, autoPilot: true, sensitivity: 1, invertThrust: false, invertTurn: false, fx: 0, sound: true } };
+  const def = { best: {}, settings: { control: 'touch', autoCut: true, pilotMode: 'plan', sensitivity: 1, invertThrust: false, invertTurn: false, fx: 0, sound: true } };
   try { const s = JSON.parse(localStorage.getItem(SAVE_KEY)); return { ...def, ...s, settings: { ...def.settings, ...(s && s.settings) } }; }
   catch { return def; }
 })();
@@ -92,7 +93,7 @@ function startLevel(li) {
   game = {
     li, L, world, ship: world.initialShip(),
     t: 0, plan: [], fuel: L.fuel, used: 0,
-    warp: 1, sas: 'plan', auto: S.autoPilot, autoThr: 0, camMode: 'auto', cam: makeCam(), camInit: false,
+    warp: 1, sas: 'plan', auto: S.pilotMode !== 'manual', autoFull: S.pilotMode === 'full', autoPhase: 'plan', autoThr: 0, camMode: 'auto', cam: makeCam(), camInit: false,
     trail: [], trailTimer: 0, live: null, liveTimer: 0, planPred: null,
     thrustVis: 0, throttle: 0, result: null, endTimer: 0, landTimer: 0,
     toast: null, lastBeep: -1, st: new Float64Array(world.bodies.length * 4),
@@ -104,7 +105,8 @@ function startLevel(li) {
 function openPlanner(inFlight) {
   planner = new Planner(game, {
     inFlight,
-    onAutoChange: (v) => { S.autoPilot = v; persist(); game.autoThr = 0; },
+    onSearchDone: () => sfx.chatter(0.7),
+    onAutoChange: (mode) => { S.pilotMode = mode; persist(); game.auto = mode !== 'manual'; game.autoFull = mode === 'full'; game.autoThr = 0; },
     onLaunch: (pred) => {
       game.planPred = pred;
       planner = null;
@@ -135,17 +137,23 @@ function abortButton(x, y, w, h, size = 11) {
   }, { size, active: armed, alpha: armed ? 0.8 + 0.2 * Math.sin(clock * 12) : 1 });
 }
 
+/**
+ * Automatic landing (beginner mode): velocity-tracking controller in the target's frame.
+ * Far from the site it flies to a waypoint above the surface (moving along the arc toward the site),
+ * then descends vertically over the site and touches down upright. Returns the throttle for this sub-step.
+ */
 function disengageAuto(msg, toLanding = false) {
   const g = game;
   g.auto = false;
   g.autoThr = 0;
+  g.autoSearch = null;
   if (toLanding) { g.sas = 'retro'; sfx.chatter(0.5); } else sfx.denied();
   toast(msg, 3);
 }
 function engageAuto() {
   const g = game;
-  if (!currentNode(g)) { toast('AUCUNE MANOEUVRE A EXECUTER'); sfx.denied(); return; }
   g.auto = true; g.autoThr = 0; g.sas = 'plan';
+  if (!currentNode(g)) { g.autoFull = true; toast('ALUNISSAGE AUTOMATIQUE ENGAGE'); return; }
   toast('PILOTE AUTO ENGAGE');
 }
 
@@ -197,8 +205,16 @@ function sasHeading(g, st) {
   switch (g.sas) {
     case 'pro': case 'retro': {
       const vx = s.vx - st[o + 2], vy = s.vy - st[o + 3];
-      if (Math.hypot(vx, vy) < 0.5) return null;
-      return Math.atan2(vy, vx) + (g.sas === 'retro' ? Math.PI : 0);
+      const up = Math.atan2(s.y - st[o + 1], s.x - st[o]);
+      const near = w.nearest(s, st);
+      const low = near.k === ref && near.alt < 80;
+      const v = Math.hypot(vx, vy);
+      // slow: the velocity direction is meaningless and flips -> hold vertical near the ground, else hold
+      if (v < 4) return low ? up : null;
+      let h = Math.atan2(vy, vx) + (g.sas === 'retro' ? Math.PI : 0);
+      // near the ground never point the nose more than 70° away from the local vertical
+      if (low) h = up + clamp(wrapPi(h - up), -1.22, 1.22);
+      return h;
     }
     case 'vert': return Math.atan2(s.y - st[o + 1], s.x - st[o]);
     case 'plan': {
@@ -217,8 +233,37 @@ function updateFlight(dt) {
   // autopilot: flies the planned burns exactly; any manual input hands control back
   if (g.auto) {
     if (Math.abs(input.turn) > 0.02 || input.throttle > 0) disengageAuto('PILOTE AUTO DESENGAGE');
-    else if (!currentNode(g)) disengageAuto(g.plan.length ? "PLAN EXECUTE — A VOUS POUR L'ALUNISSAGE" : 'PILOTE AUTO: AUCUN PLAN', true);
-    else g.sas = 'plan';
+    else if (currentNode(g)) { g.autoPhase = 'plan'; g.sas = 'plan'; }
+    else if (g.autoFull) {
+      const stP = w.states(g.t, g.st), r = w.relToTarget(s, stP), tb = w.bodies[w.target];
+      // same criterion as the plan search: close in, or at closest approach within 8 radii
+      const leaving = g.autoPrevD != null && r.d > g.autoPrevD && r.d < tb.r * 8;
+      g.autoPrevD = r.d;
+      const phase = g.autoPhase === 'land' || s.landed === w.target || leaving || r.d < Math.max(w.captureR * 1.6, tb.r * 5) ? 'land' : 'wait';
+      if (phase === 'land' && g.autoPhase !== 'land') { toast('ALUNISSAGE AUTOMATIQUE'); sfx.chatter(0.5); }
+      g.autoPhase = phase;
+      // closed loop: flybys are chaotic, so if the live prediction no longer reaches the target, re-plan
+      if (phase === 'wait' && !g.autoSearch && g.live && g.t > (g.autoFixT ?? -1)) {
+        const e = g.live.end;
+        if (!isFinite(landingCost(g.live, w)) || (e && (e.type === 'impact' || e.type === 'lost'))) {
+          g.autoSearch = searchPlan(w, { ...s }, g.t, { iters: 700 });
+          g.autoFixT = g.t + 4;
+          toast('CORRECTION DE TRAJECTOIRE...', 3); sfx.chatter(0.4);
+        }
+      }
+    } else disengageAuto(g.plan.length ? "PLAN EXECUTE — A VOUS POUR L'ALUNISSAGE" : 'PILOTE AUTO: AUCUN PLAN', true);
+  }
+  if (g.auto && g.autoSearch) {
+    const t0 = performance.now();
+    let r;
+    do r = g.autoSearch.next(); while (!r.done && performance.now() - t0 < 20);
+    if (!r.done) { sfx.engine(0); return; } // time stays frozen while the correction is computed
+    g.autoSearch = null;
+    if (r.value) {
+      for (const n of r.value.nodes) g.plan.push(n);
+      g.autoPhase = 'plan'; g.sas = 'plan';
+      toast(`CORRECTION : ${r.value.nodes.reduce((a, n) => a + n.dv, 0).toFixed(1)} ΔV`, 3);
+    } else toast('PAS DE CORRECTION TROUVEE', 3);
   }
   let throttle = g.result ? 0 : input.throttle;
   if (g.cutUntilRelease) { if (input.throttle === 0) g.cutUntilRelease = false; else throttle = 0; }
@@ -228,7 +273,7 @@ function updateFlight(dt) {
 
   // attitude: manual input overrides the hold mode
   if (!g.result || g.result.ok) {
-    const autoBurning = g.auto && currentNode(g) && g.t >= currentNode(g).t;
+    const autoBurning = g.auto && ((currentNode(g) && g.t >= currentNode(g).t) || g.autoPhase === 'land');
     if (Math.abs(input.turn) > 0.02) s.heading += input.turn * TURN_RATE * dt;
     else if (!autoBurning) {
       const h = sasHeading(g, st);
@@ -247,6 +292,7 @@ function updateFlight(dt) {
     if (cur.status === 'pending' && left < -12) { cur.status = 'missed'; toast('MANOEUVRE MANQUEE — REPLANIFIEZ (PLAN)', 3.5); fx.glitch = 0.3; }
     if (cur.status === 'active' && g.t > cur.t + cur.dv / THRUST_ACC + 20) cur.status = 'done';
   }
+  if (g.auto && g.autoPhase === 'land') g.warp = 1;
   if (g.warp > 1 && s.landed < 0) {
     const n = w.nearest(s, st);
     if (n.alt < 30 && n.vr < 0) { g.warp = 1; toast('PROXIMITE DU SOL'); }
@@ -259,7 +305,10 @@ function updateFlight(dt) {
     let h = Math.min(gdt, w.adaptiveDt(s, g.t, 1 / 120));
     let thr = throttle;
     if (g.auto) thr = 0;
-    if (g.auto && cur && cur.status !== 'done' && !g.result) {
+    if (g.auto && !cur && g.autoPhase === 'land' && !g.result) {
+      h = Math.min(h, 1 / 60);
+      thr = landingControl(g, h);
+    } else if (g.auto && cur && cur.status !== 'done' && !g.result) {
       // start exactly at the planned time, full throttle, attitude updated every sub-step (like the predictor)
       if (g.t < cur.t) { h = Math.min(h, cur.t - g.t + 1e-7); thr = 0; }
       else {
@@ -284,7 +333,7 @@ function updateFlight(dt) {
     const c = w.step(s, g.t, h, thr);
     const dv = THRUST_ACC * thr * h;
     g.used += dv;
-    if (g.auto && dv > 0) autoBurned = true;
+    if (g.auto && dv > 0) { autoBurned = true; g.autoLastThr = thr; }
     if (inNode && dv > 0) {
       cur.status = 'active';
       cur.dvDone = (cur.dvDone || 0) + dv;
@@ -299,7 +348,7 @@ function updateFlight(dt) {
     if (c && !g.result) { if (onContact(c)) break; }
     if (!g.result && w.isLost(s)) { endLevel(false, 'PERDU DANS LE VIDE'); break; }
   }
-  if (g.auto) { throttle = autoBurned ? 1 : 0; g.autoThr = throttle; }
+  if (g.auto) { throttle = autoBurned ? Math.max(0.05, g.autoLastThr || 1) : 0; g.autoThr = throttle; }
   // landed on the target, engine off -> mission complete
   if (!g.result && s.landed === w.target && throttle === 0) {
     g.landTimer += dt;
@@ -533,7 +582,9 @@ function drawHUD(time, near, st) {
     else if (n.status === 'active') { gl = `MANOEUVRE ${idx} — POUSSEZ ! RESTE ΔV ${dvLeft(n).toFixed(1)}`; ga = 0.75 + 0.25 * Math.sin(time * 10); }
     else if (left2 > 0) gl = `MANOEUVRE ${idx} DANS ${left2.toFixed(left2 < 10 ? 1 : 0)}S  ΔV ${n.dv.toFixed(1)}  ${g.sas === 'plan' ? '◇ AUTO' : '◇ VISEZ LE LOSANGE'}`;
     else { gl = `MANOEUVRE ${idx} : ALLUMEZ !  ΔV ${n.dv.toFixed(1)}`; ga = 0.6 + 0.4 * Math.sin(time * 12); }
-  } else if (g.plan.length) gl = s.landed === w.target ? 'COUPEZ LES GAZ' : 'PLAN TERMINE — POSEZ-VOUS SUR LA CIBLE';
+  } else if (g.auto && g.autoPhase === 'wait') gl = "PILOTE AUTO — APPROCHE, ALUNISSAGE AUTO A L'ARRIVEE";
+  else if (g.auto && g.autoPhase === 'land') gl = `PILOTE AUTO — ALUNISSAGE SUR LE SITE  ALT ${Math.max(0, near.alt).toFixed(0)}`;
+  else if (g.plan.length) gl = s.landed === w.target ? 'COUPEZ LES GAZ' : 'PLAN TERMINE — POSEZ-VOUS SUR LA CIBLE';
   if (gl) text(gl, W / 2, gy + gh + 27 * U, 10, 'center', ga);
   if (n && n.status === 'active') {
     const bw = gw, by = gy + gh + 33 * U;

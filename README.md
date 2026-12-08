@@ -27,10 +27,19 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
      **frondes** (`FRONDE +4.2` : vitesse gagnée au passage d'un astre en mouvement), l'arrivée et
      le point de contact sur la cible (piste / hors piste / pente) ;
    - TOUT / ORIGINE / CIBLE recadrent la vue ; CIBLE zoome sur la cible à l'heure d'arrivée pour
-     repérer les pistes. Glisser = déplacer, pincer / molette = zoomer.
-2. **Vol manuel** : le décollage se fait depuis le sol. Le mode d'attitude PLAN ◇ oriente le module
-   pour la manœuvre en cours ; un compte à rebours bipe à T-3, T-2, T-1. Mettez les gaz au top,
-   la **coupure auto** arrête le moteur quand le ΔV prévu est atteint (désactivable).
+     repérer les pistes. Glisser = déplacer, pincer / molette = zoomer ;
+   - **site d'alunissage** : un drapeau sur la cible. SITE ► passe d'une piste à l'autre, toucher le
+     sol de la cible le place ailleurs (il s'aimante aux pistes proches). Le plan indique l'écart
+     entre le point d'arrivée prévu et le site ; en vol, le site reste affiché et le bilan dit à
+     quelle distance du site vous vous êtes posé.
+2. **Vol** — deux façons d'exécuter le plan :
+   - **pilote automatique** (par défaut, bouton PILOTE AUTO dans le plan, AUTO en vol) : il oriente
+     le module, allume pile à l'heure et coupe au ΔV prévu, exactement comme la prédiction. Toucher
+     les gaz ou le manche le désengage. Une fois la dernière manœuvre faite, il rend la main pour
+     l'alunissage (moteur coupé, mode RETRO) ;
+   - **manuel** : le mode d'attitude PLAN ◇ oriente le module, un compte à rebours bipe à T-3, T-2,
+     T-1, vous mettez les gaz au top et la **coupure auto** arrête le moteur au ΔV prévu
+     (désactivable).
    Le plan reste affiché en tirets longs avec un repère PLAN : là où vous devriez être.
    Les pointillés courts montrent la trajectoire balistique réelle.
 3. **Atterrissage à la main** : près du sol la caméra zoome et pivote (le haut = la verticale

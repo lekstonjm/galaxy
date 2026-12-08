@@ -352,16 +352,61 @@ export function drawPathEnd(cam, pred, world, tNow, labels = true) {
     const site = e.star ? 'ETOILE' : `${e.pad >= 0 ? 'PISTE' : 'HORS PISTE'} PENTE ${(e.slope * 57.3).toFixed(0)}°`;
     msg = e.type === 'target' ? `CONTACT CIBLE ${dt} ${e.relV.toFixed(0)} U/S` : `IMPACT ${world.bodies[e.k].name} ${dt}`;
     if (labels) text(msg, x + 10, y - 10, 10, 'left', 0.9);
-    if (labels && e.type === 'target') text(site, x + 10, y + 4, 9, 'left', 0.7);
+    if (labels && e.type === 'target') text(site + siteGapLabel(world, e), x + 10, y + 4, 9, 'left', 0.7);
   } else if (e.type === 'land') {
     c.beginPath(); c.arc(x, y, 7, 0, TAU); c.stroke();
     c.beginPath(); c.arc(x, y, 2, 0, TAU); c.stroke();
-    msg = `POSE ${dt}`;
-    text(msg, x + 10, y - 10, 10, 'left', 0.9);
+    msg = `POSE ${dt}${e.k === world.target ? siteGapLabel(world, e) : ''}`;
+    if (labels) text(msg, x + 10, y - 10, 10, 'left', 0.9);
   } else if (e.type === 'lost') {
     msg = 'PERDU DANS LE VIDE';
     text(msg, x + 10, y - 10, 10, 'left', 0.7);
   }
   c.globalAlpha = 1;
   return msg;
+}
+
+/** Signed distance along the surface between a contact point and the chosen landing site. */
+export function siteGap(world, th) {
+  if (world.siteTheta == null) return null;
+  const b = world.bodies[world.target];
+  let d = th - world.siteTheta;
+  d = Math.atan2(Math.sin(d), Math.cos(d));
+  return d * terrainR(b, world.siteTheta);
+}
+function siteGapLabel(world, e) {
+  const g = siteGap(world, e.th);
+  if (g == null) return '';
+  return Math.abs(g) < 5 ? '  SUR LE SITE' : `  SITE A ${Math.abs(g).toFixed(0)} U`;
+}
+
+/** Landing-site marker on the target surface (flag + chevron), at body position (bx, by). */
+export function drawSite(cam, world, bx, by, time, label = true) {
+  if (world.siteTheta == null) return;
+  const c = V.ctx;
+  const b = world.bodies[world.target], th = world.siteTheta;
+  const R = terrainR(b, th);
+  const [gx, gy] = toScreen(cam, bx + Math.cos(th) * R, by + Math.sin(th) * R);
+  const a = th + cam.rot;                       // outward direction on screen
+  const nx = Math.cos(a), ny = Math.sin(a);
+  const L = Math.max(16, Math.min(40, 4 * cam.s)) * V.U;
+  const blink = 0.6 + 0.4 * Math.sin(time * 5);
+  c.lineWidth = 1.6; c.globalAlpha = blink;
+  c.beginPath(); c.moveTo(gx, gy); c.lineTo(gx + nx * L, gy + ny * L); c.stroke();
+  // flag
+  const tx = -ny, ty = nx;
+  c.beginPath();
+  c.moveTo(gx + nx * L, gy + ny * L);
+  c.lineTo(gx + nx * (L - 4) + tx * 8, gy + ny * (L - 4) + ty * 8);
+  c.lineTo(gx + nx * (L - 8), gy + ny * (L - 8));
+  c.stroke();
+  // chevron pointing down to the ground
+  const k = L + 6;
+  c.beginPath();
+  c.moveTo(gx + nx * (k + 6) + tx * 5, gy + ny * (k + 6) + ty * 5);
+  c.lineTo(gx + nx * k, gy + ny * k);
+  c.lineTo(gx + nx * (k + 6) - tx * 5, gy + ny * (k + 6) - ty * 5);
+  c.stroke();
+  c.globalAlpha = 1;
+  if (label) text('SITE', gx + nx * (k + 16), gy + ny * (k + 16) + 3, 9, 'center', 0.9);
 }

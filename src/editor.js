@@ -4,8 +4,9 @@ import { THRUST_ACC } from './physics.js';
 import { simulatePlan, pendingNodes, dvLeft, pathAt, landingCost } from './plan.js';
 import {
   V, TAU, clamp, fmtT, text, button, jog, panel, widget, ui, makeCam, toScreen, fromScreen,
-  drawSystem, drawPath, drawFlybys, drawPathEnd, drawShip, shipPx,
+  drawSystem, drawPath, drawFlybys, drawPathEnd, drawShip, shipPx, drawSite, siteGap,
 } from './gfx.js';
+import { terrainR } from './physics.js';
 
 const DEG = Math.PI / 180;
 
@@ -30,6 +31,20 @@ export class Planner {
 
   get tMin() { return this.g.t; }
 
+  /** Cycle the landing site through the target's pads and zoom on it. */
+  nextSite() {
+    const w = this.g.world, pads = w.bodies[w.target].terrain.pads;
+    const i = pads.findIndex((p) => Math.abs(p.a - w.siteTheta) < 1e-6);
+    w.siteTheta = pads[(i + 1) % pads.length].a;
+    this.fit('target');
+  }
+
+  siteName() {
+    const w = this.g.world, pads = w.bodies[w.target].terrain.pads;
+    const i = pads.findIndex((p) => Math.abs(p.a - w.siteTheta) < 1e-6);
+    return i >= 0 ? `PISTE ${i + 1}` : 'SITE LIBRE';
+  }
+
   addDefaultLaunch() {
     const w = this.g.world, L = this.g.L;
     const b = w.bodies[L.start];
@@ -45,7 +60,7 @@ export class Planner {
   recompute() {
     const g = this.g;
     const nodes = pendingNodes(g.plan);
-    this.pred = simulatePlan(g.world, g.ship, g.t, nodes, { horizon: 110, base: 1 / 15, maxSteps: 12000 });
+    this.pred = simulatePlan(g.world, g.ship, g.t, nodes, { horizon: 110, base: 1 / 60, maxSteps: 40000 });
     this.dvPlan = nodes.reduce((a, n) => a + dvLeft(n), 0);
     this.landCost = landingCost(this.pred, g.world);
     this.dirty = false;
@@ -158,7 +173,17 @@ export class Planner {
       const d = Math.hypot(sx - x, sy - y);
       if (d < bd) { bd = d; best = m.n; }
     }
-    if (best) { this.sel = best; this.tau = Math.max(best.t, this.tMin); }
+    if (best) { this.sel = best; this.tau = Math.max(best.t, this.tMin); return; }
+    // tap on the target's ground: choose the landing site (snaps to a nearby pad)
+    const w = this.g.world, k = w.target, b = w.bodies[k];
+    const st = w.states(this.tau, new Float64Array(w.bodies.length * 4));
+    const [wx, wy] = fromScreen(this.cam, x, y);
+    const dx = wx - st[4 * k], dy = wy - st[4 * k + 1];
+    const th = Math.atan2(dy, dx);
+    if (Math.abs(Math.hypot(dx, dy) - terrainR(b, th)) < 14 / this.cam.s + 2) {
+      const pad = b.terrain.pads.find((p) => Math.abs(Math.atan2(Math.sin(th - p.a), Math.cos(th - p.a))) < p.half * 2.5);
+      w.siteTheta = pad ? pad.a : th;
+    }
   }
 
   // ---------------------------------------------------------------- drawing
@@ -187,6 +212,10 @@ export class Planner {
     const p = this.pred;
     drawPath(cam, p, { time });
     drawFlybys(cam, p, w, time);
+    {
+      const st = w.states(this.tau, new Float64Array(w.bodies.length * 4));
+      drawSite(cam, w, st[4 * w.target], st[4 * w.target + 1], time, w.bodies[w.target].r * cam.s > 4);
+    }
     const endMsg = drawPathEnd(cam, p, w, this.tau);
     // burn nodes: diamond + thrust arrow
     for (const m of p.marks) {
@@ -221,8 +250,16 @@ export class Planner {
     text('PLAN DE VOL', lay.map.x + 14 * U, 22 * U, 14, 'left');
     text(`APERCU T+${fmtT(this.tau)}`, lay.map.x + 14 * U, 38 * U, 10, 'left', 0.8);
     if (endMsg) text(endMsg, lay.map.x + 14 * U, 52 * U, 9, 'left', 0.6);
+    {
+      const e = p.end;
+      const gap = e && e.k === w.target ? siteGap(w, e.th) : null;
+      text(`SITE: ${this.siteName()}${gap == null ? '' : Math.abs(gap) < 5 ? ' — DANS LE MILLE' : ` — ECART ${Math.abs(gap).toFixed(0)} U`}`,
+        lay.map.x + 14 * U, 66 * U, 9, 'left', gap != null && Math.abs(gap) < 5 ? 1 : 0.7);
+      text('TOUCHEZ LE SOL DE LA CIBLE POUR CHOISIR LE SITE', lay.map.x + 14 * U, lay.tl.y - 34 * U, 8, 'left', 0.4);
+    }
     // view buttons
-    const bw = 62 * U, bh = 26 * U, bx = lay.map.x + lay.map.w - 3 * (bw + 6 * U) - 8 * U;
+    const bw = 58 * U, bh = 26 * U, bx = lay.map.x + lay.map.w - 4 * (bw + 6 * U) - 8 * U;
+    button('SITE ►', bx + 3 * (bw + 6 * U), 10 * U, bw, bh, () => this.nextSite(), { size: 9 });
     button('TOUT', bx, 10 * U, bw, bh, () => this.fit('all'), { size: 9, active: this.camFit === 'all' && this.camTarget });
     button('ORIGINE', bx + bw + 6 * U, 10 * U, bw, bh, () => this.fit('start'), { size: 9 });
     button('CIBLE', bx + 2 * (bw + 6 * U), 10 * U, bw, bh, () => this.fit('target'), { size: 9 });
@@ -334,11 +371,10 @@ export class Planner {
     const hb = (w - 8 * U) / 2;
     button('+ AJOUTER', x, y, hb, rowH, () => this.addNode(), { size: 9 });
     button('SUPPRIMER', x + hb + 8 * U, y, hb, rowH, () => this.deleteNode(), { size: 9, alpha: n ? 1 : 0.4 });
+    y += rowH + 8 * U;
+    button(g.auto ? 'PILOTE AUTO : OUI' : 'PILOTE AUTO : NON', x, y, w, rowH, () => { g.auto = !g.auto; this.onAutoChange && this.onAutoChange(g.auto); }, { size: 9, active: g.auto });
     // bottom: launch / menu
     const bh = 34 * U, by = pa.y + pa.h - bh - 12 * U;
-    if (pa.w > pa.h) {
-      // portrait: side by side already fine
-    }
     button(this.inFlight ? 'REPRENDRE ▶' : 'LANCER ▶', x, by, w * 0.64, bh, () => this.onLaunch(this.pred), { size: 13 });
     button(this.inFlight ? 'RETOUR' : 'ANNULER', x + w * 0.68, by, w * 0.32, bh, () => this.onMenu(), { size: 10 });
   }

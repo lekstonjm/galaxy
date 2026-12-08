@@ -7,13 +7,13 @@ import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft } from 
 import { Planner } from './editor.js';
 import {
   V, TAU, clamp, lerp, fmtT, text, wrap, button, panel, widget, ui, uiBeginFrame, attachUI, setClickSound, setTickSound,
-  vecStar, makeCam, toScreen, drawShip, shipPx, drawSystem, drawPath, drawFlybys, drawPathEnd,
+  vecStar, makeCam, toScreen, drawShip, shipPx, drawSystem, drawPath, drawFlybys, drawPathEnd, drawSite, siteGap,
 } from './gfx.js';
 
 // ---------------------------------------------------------------- persistence
 const SAVE_KEY = 'fronde.v2';
 const save = (() => {
-  const def = { best: {}, settings: { control: 'touch', autoCut: true, sensitivity: 1, invertThrust: false, invertTurn: false, fx: 0, sound: true } };
+  const def = { best: {}, settings: { control: 'touch', autoCut: true, autoPilot: true, sensitivity: 1, invertThrust: false, invertTurn: false, fx: 0, sound: true } };
   try { const s = JSON.parse(localStorage.getItem(SAVE_KEY)); return { ...def, ...s, settings: { ...def.settings, ...(s && s.settings) } }; }
   catch { return def; }
 })();
@@ -80,10 +80,11 @@ function startFromTitle() {
 function startLevel(li) {
   const L = LEVELS[li];
   const world = new World(L);
+  world.siteTheta = world.bodies[L.target].terrain.pads[0].a;
   game = {
     li, L, world, ship: world.initialShip(),
     t: 0, plan: [], fuel: L.fuel, used: 0,
-    warp: 1, sas: 'plan', camMode: 'auto', cam: makeCam(), camInit: false,
+    warp: 1, sas: 'plan', auto: S.autoPilot, autoThr: 0, camMode: 'auto', cam: makeCam(), camInit: false,
     trail: [], trailTimer: 0, live: null, liveTimer: 0, planPred: null,
     thrustVis: 0, throttle: 0, result: null, endTimer: 0, landTimer: 0,
     toast: null, lastBeep: -1, st: new Float64Array(world.bodies.length * 4),
@@ -95,6 +96,7 @@ function startLevel(li) {
 function openPlanner(inFlight) {
   planner = new Planner(game, {
     inFlight,
+    onAutoChange: (v) => { S.autoPilot = v; persist(); if (v) { game.autoThr = input.throttle = 0; } },
     onLaunch: (pred) => {
       game.planPred = pred;
       planner = null;
@@ -123,6 +125,22 @@ function abortButton(x, y, w, h, size = 11) {
   button(armed ? 'CONFIRMER ?' : 'ANNULER LA MISSION', x, y, w, h, () => {
     if (clock < abortArmed) abortMission(); else { abortArmed = clock + 3; sfx.denied(); }
   }, { size, active: armed, alpha: armed ? 0.8 + 0.2 * Math.sin(clock * 12) : 1 });
+}
+
+function disengageAuto(msg, toLanding = false) {
+  const g = game;
+  g.auto = false;
+  // hand over with the engine off, unless the pilot just grabbed the throttle
+  if (Math.abs(input.throttle - g.autoThr) < 1e-6) input.throttle = 0;
+  g.autoThr = 0;
+  if (toLanding) { g.sas = 'retro'; sfx.chatter(0.5); } else sfx.denied();
+  toast(msg, 3);
+}
+function engageAuto() {
+  const g = game;
+  if (!currentNode(g)) { toast('AUCUNE MANOEUVRE A EXECUTER'); sfx.denied(); return; }
+  g.auto = true; g.autoThr = input.throttle = 0; g.sas = 'plan';
+  toast('PILOTE AUTO ENGAGE');
 }
 
 function pauseGame() { if (state === 'play') { state = 'pause'; sfx.engine(0); } }
@@ -190,15 +208,22 @@ function sasHeading(g, st) {
 function updateFlight(dt) {
   const g = game, w = g.world, s = g.ship;
   input.update(dt);
+  // autopilot: flies the planned burns exactly; any manual input hands control back
+  if (g.auto) {
+    if (Math.abs(input.turn) > 0.02 || Math.abs(input.throttle - g.autoThr) > 1e-6) disengageAuto('PILOTE AUTO DESENGAGE');
+    else if (!currentNode(g)) disengageAuto(g.plan.length ? "PLAN EXECUTE — A VOUS POUR L'ALUNISSAGE" : 'PILOTE AUTO: AUCUN PLAN', true);
+    else g.sas = 'plan';
+  }
   let throttle = g.result ? 0 : input.throttle;
   if (g.fuel - g.used <= 0.001) throttle = 0;
-  if (throttle > 0 && g.warp > 1) g.warp = 1;
+  if (throttle > 0 && g.warp > 1 && !g.auto) g.warp = 1;
   const st = w.states(g.t, g.st);
 
   // attitude: manual input overrides the hold mode
   if (!g.result || g.result.ok) {
+    const autoBurning = g.auto && currentNode(g) && g.t >= currentNode(g).t;
     if (Math.abs(input.turn) > 0.02) s.heading += input.turn * TURN_RATE * dt;
-    else {
+    else if (!autoBurning) {
       const h = sasHeading(g, st);
       if (h != null) s.heading += clamp(wrapPi(h - s.heading), -TURN_RATE * 1.2 * dt, TURN_RATE * 1.2 * dt);
     }
@@ -222,26 +247,44 @@ function updateFlight(dt) {
 
   let gdt = Math.min(dt, 1 / 20) * g.warp;
   if (g.result && !g.result.ok) gdt = 0;
+  let autoBurned = false;
   while (gdt > 1e-6) {
-    const h = Math.min(gdt, w.adaptiveDt(s, g.t, 1 / 120));
+    let h = Math.min(gdt, w.adaptiveDt(s, g.t, 1 / 120));
     let thr = throttle;
+    if (g.auto) thr = 0;
+    if (g.auto && cur && cur.status !== 'done' && !g.result) {
+      // start exactly at the planned time, full throttle, attitude updated every sub-step (like the predictor)
+      if (g.t < cur.t) { h = Math.min(h, cur.t - g.t + 1e-7); thr = 0; }
+      else {
+        thr = 1;
+        const stA = w.states(g.t, g.st);
+        if (cur.frame == null) Object.assign(cur, nodeFrame(w, stA, s));
+        const target = frameDir(stA, s, cur.frame, cur.ref) + cur.angle;
+        const mt = TURN_RATE * 1.2 * h;
+        s.heading += clamp(wrapPi(target - s.heading), -mt, mt);
+        if (s.landed >= 0) s.heading = s.theta + clamp(wrapPi(s.heading - s.theta), -GROUND_TILT, GROUND_TILT);
+        h = Math.min(h, 1 / 60);
+      }
+    }
     const remaining = g.fuel - g.used;
     if (THRUST_ACC * thr * h > remaining) thr = remaining / (THRUST_ACC * h);
     // automatic engine cut-off at the end of a planned burn (precise execution of the plan)
     const inNode = cur && cur.status !== 'done' && g.t >= cur.t - 2;
-    if (inNode && S.autoCut && thr > 0) {
+    if (inNode && (S.autoCut || g.auto) && thr > 0) {
       const need = cur.dv - (cur.dvDone || 0);
       if (THRUST_ACC * thr * h > need) thr = Math.max(0, need / (THRUST_ACC * h));
     }
     const c = w.step(s, g.t, h, thr);
     const dv = THRUST_ACC * thr * h;
     g.used += dv;
+    if (g.auto && dv > 0) autoBurned = true;
     if (inNode && dv > 0) {
       cur.status = 'active';
       cur.dvDone = (cur.dvDone || 0) + dv;
-      if (cur.dvDone >= cur.dv - (S.autoCut ? 0.01 : 0.3)) {
+      if (cur.dvDone >= cur.dv - (S.autoCut || g.auto ? 0.01 : 0.3)) {
         cur.status = 'done'; sfx.nodeDone();
-        if (S.autoCut) { throttle = 0; input.throttle = 0; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
+        if (g.auto) toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} EXECUTEE`);
+        else if (S.autoCut) { throttle = 0; input.throttle = 0; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
         else toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPEZ LES GAZ`);
       }
     }
@@ -249,10 +292,15 @@ function updateFlight(dt) {
     if (c && !g.result) { if (onContact(c)) break; }
     if (!g.result && w.isLost(s)) { endLevel(false, 'PERDU DANS LE VIDE'); break; }
   }
+  if (g.auto) { throttle = autoBurned ? 1 : 0; g.autoThr = input.throttle = throttle; }
   // landed on the target, engine off -> mission complete
   if (!g.result && s.landed === w.target && throttle === 0) {
     g.landTimer += dt;
-    if (g.landTimer > 1.5) endLevel(true, padAt(w.bodies[w.target], s.theta) >= 0 ? 'POSE SUR LA PISTE' : 'POSE HORS PISTE');
+    if (g.landTimer > 1.5) {
+      const gap = siteGap(w, s.theta);
+      const where = gap != null && Math.abs(gap) < 5 ? 'POSE SUR LE SITE' : `POSE A ${Math.abs(gap).toFixed(0)} U DU SITE`;
+      endLevel(true, `${where}${padAt(w.bodies[w.target], s.theta) >= 0 ? ' — PISTE' : ''}`);
+    }
   } else g.landTimer = 0;
 
   g.throttle = throttle;
@@ -268,7 +316,7 @@ function updateFlight(dt) {
   g.liveTimer -= dt;
   if (!g.result && g.liveTimer <= 0) {
     g.liveTimer = throttle > 0 ? 0.04 : 0.12;
-    g.live = s.landed >= 0 ? null : simulatePlan(w, s, g.t, [], { horizon: 70, base: 1 / 15, maxSteps: 5000 });
+    g.live = s.landed >= 0 ? null : simulatePlan(w, s, g.t, [], { horizon: 70, base: 1 / 30, maxSteps: 9000 });
   }
   if (g.result) g.endTimer += dt;
 }
@@ -354,6 +402,7 @@ function drawFlightWorld(time, near, st) {
   ctx.strokeStyle = '#fff'; ctx.fillStyle = '#fff';
   const low = near.alt < 80 && s.landed < 0 || s.landed >= 0;
   drawSystem(w, g.t, cam, time, { hideTarget: near.k === w.target && low });
+  drawSite(cam, w, st[4 * w.target], st[4 * w.target + 1], time, w.bodies[w.target].r * cam.s > 4);
 
   // flight plan (dim) and where you should be on it now
   if (g.planPred) {
@@ -473,7 +522,8 @@ function drawHUD(time, near, st) {
   let gl = null, ga = 0.9;
   if (n) {
     const idx = g.plan.indexOf(n) + 1, left2 = n.t - g.t;
-    if (n.status === 'active') { gl = `MANOEUVRE ${idx} — POUSSEZ ! RESTE ΔV ${dvLeft(n).toFixed(1)}`; ga = 0.75 + 0.25 * Math.sin(time * 10); }
+    if (g.auto) { gl = n.status === 'active' || left2 <= 0 ? `PILOTE AUTO — POUSSEE ${idx}  RESTE ΔV ${dvLeft(n).toFixed(1)}` : `PILOTE AUTO — MANOEUVRE ${idx} DANS ${left2.toFixed(left2 < 10 ? 1 : 0)}S  ΔV ${n.dv.toFixed(1)}`; }
+    else if (n.status === 'active') { gl = `MANOEUVRE ${idx} — POUSSEZ ! RESTE ΔV ${dvLeft(n).toFixed(1)}`; ga = 0.75 + 0.25 * Math.sin(time * 10); }
     else if (left2 > 0) gl = `MANOEUVRE ${idx} DANS ${left2.toFixed(left2 < 10 ? 1 : 0)}S  ΔV ${n.dv.toFixed(1)}  ${g.sas === 'plan' ? '◇ AUTO' : '◇ VISEZ LE LOSANGE'}`;
     else { gl = `MANOEUVRE ${idx} : ALLUMEZ !  ΔV ${n.dv.toFixed(1)}`; ga = 0.6 + 0.4 * Math.sin(time * 12); }
   } else if (g.plan.length) gl = s.landed === w.target ? 'COUPEZ LES GAZ' : 'PLAN TERMINE — POSEZ-VOUS SUR LA CIBLE';
@@ -492,7 +542,8 @@ function drawHUD(time, near, st) {
   button('II', bx, m, bs, bs, pauseGame, { size: 12 }); bx -= bs * 1.6 + gap;
   button('PLAN', bx, m, bs * 1.6, bs, () => openPlanner(true), { size: 9 }); bx -= bs * 1.9 + gap;
   button(`VUE ${CAMS.find((c) => c[0] === g.camMode)[1]}`, bx, m, bs * 1.9, bs, cycleCam, { size: 8 }); bx -= bs * 1.2 + gap;
-  button(`X${g.warp}`, bx, m, bs * 1.2, bs, cycleWarp, { size: 10, active: g.warp > 1 });
+  button(`X${g.warp}`, bx, m, bs * 1.2, bs, cycleWarp, { size: 10, active: g.warp > 1 }); bx -= bs * 1.5 + gap;
+  button('AUTO', bx, m, bs * 1.5, bs, () => (g.auto ? disengageAuto('PILOTE AUTO COUPE') : engageAuto()), { size: 9, active: g.auto });
   if (S.control === 'tilt') { bx -= bs + gap; button('CAL', bx, m, bs, bs, () => { input.calibrate(); fx.glitch = 0.3; }, { size: 9 }); }
 
   // telemetry: landing data near the ground, navigation data otherwise

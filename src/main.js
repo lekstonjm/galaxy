@@ -106,6 +106,7 @@ function openPlanner(inFlight) {
   planner = new Planner(game, {
     inFlight,
     onSearchDone: () => sfx.chatter(0.7),
+    onNodeAdded: () => { sfx.select(); fx.glitch = Math.max(fx.glitch, 0.15); },
     onAutoChange: (mode) => { S.pilotMode = mode; persist(); game.auto = mode !== 'manual'; game.autoFull = mode === 'full'; game.autoThr = 0; },
     onLaunch: (pred) => {
       game.planPred = pred;

@@ -23,6 +23,10 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
      seront à cet instant, le module aussi (sur la trajectoire prévue) ;
    - chaque **manœuvre** est horodatée (T+), avec un ΔV et un angle. Au sol l'angle se mesure depuis
      la verticale, en vol depuis le prograde (sens de la vitesse par rapport à l'astre dominant) ;
+   - **ajouter une manœuvre** : placez le curseur ▼ de la frise à l'heure voulue puis `+ AJOUT`, ou
+     faites un **appui long sur la trajectoire** à l'endroit voulu (un anneau se remplit). Toucher
+     la trajectoire déplace simplement l'aperçu à cet instant. La manœuvre sélectionnée affiche sa
+     direction de référence (VERTICALE ou VITESSE, en tirets), l'angle et la flèche de poussée ;
    - la trajectoire complète est prédite en pointillés (poussées en trait plein) avec les
      **frondes** (`FRONDE +4.2` : vitesse gagnée au passage d'un astre en mouvement), l'arrivée et
      le point de contact sur la cible (piste / hors piste / pente) ;

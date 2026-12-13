@@ -3,7 +3,7 @@
 import { THRUST_ACC } from './physics.js';
 import { simulatePlan, pendingNodes, dvLeft, pathAt, landingCost, searchPlan } from './plan.js';
 import {
-  V, TAU, clamp, fmtT, text, button, jog, panel, widget, ui, makeCam, toScreen, fromScreen,
+  V, TAU, clamp, fmtT, text, wrap, button, jog, panel, widget, ui, makeCam, toScreen, fromScreen,
   drawSystem, drawPath, drawFlybys, drawPathEnd, drawShip, shipPx, drawSite, siteGap,
 } from './gfx.js';
 import { terrainR } from './physics.js';
@@ -12,13 +12,14 @@ const DEG = Math.PI / 180;
 
 export class Planner {
   /** game: { world, ship, t, plan, L, fuel, used }  — inFlight: editing during the mission. */
-  constructor(game, { inFlight, onLaunch, onMenu, onAutoChange, onSearchDone }) {
+  constructor(game, { inFlight, onLaunch, onMenu, onAutoChange, onSearchDone, onNodeAdded }) {
     this.g = game;
     this.inFlight = inFlight;
     this.onLaunch = onLaunch;
     this.onMenu = onMenu;
     this.onAutoChange = onAutoChange;
     this.onSearchDone = onSearchDone;
+    this.onNodeAdded = onNodeAdded;
     this.tau = game.t;
     this.cam = makeCam();
     this.dirty = true;
@@ -143,9 +144,10 @@ export class Planner {
     this.sel = list[(i + d + list.length) % list.length];
     this.tau = Math.max(this.sel.t, this.tMin);
   }
-  addNode() {
-    const t = Math.max(this.tau, this.tMin + 1);
-    const n = { t: Math.round(t * 2) / 2, dv: 10, angle: 0, dvDone: 0, status: 'pending' };
+  addNode(at) {
+    const t = at != null ? Math.max(at, this.tMin + 0.05) : Math.max(this.tau, this.tMin + 1);
+    const n = { t: at != null ? Math.round(t * 100) / 100 : Math.round(t * 2) / 2, dv: 10, angle: 0, dvDone: 0, status: 'pending' };
+    this.tau = n.t; this.flash = 1;
     this.g.plan.push(n);
     this.sel = n; this.dirty = true;
   }
@@ -161,7 +163,10 @@ export class Planner {
   mapHandlers(lay) {
     const self = this;
     ui.background = {
-      down(p) { self.ptrs.set(p.id, { x: p.x, y: p.y, x0: p.x, y0: p.y }); self.pinch = null; },
+      down(p) {
+        self.ptrs.set(p.id, { x: p.x, y: p.y, x0: p.x, y0: p.y, t0: performance.now(), hit: self.pathHit(p.x, p.y) });
+        self.pinch = null;
+      },
       move(p) {
         const q = self.ptrs.get(p.id); if (!q) return;
         const cam = self.cam;
@@ -185,7 +190,7 @@ export class Planner {
       up(p) {
         const q = self.ptrs.get(p.id);
         self.ptrs.delete(p.id); self.pinch = null;
-        if (q && Math.hypot(p.x - q.x0, p.y - q.y0) < 8) self.tapMap(p.x, p.y);
+        if (q && !q.used && Math.hypot(p.x - q.x0, p.y - q.y0) < 8) self.tapMap(p.x, p.y, q.hit);
       },
     };
     ui.wheel = (e) => {
@@ -198,7 +203,21 @@ export class Planner {
     };
   }
 
-  tapMap(x, y) {
+  /** Nearest point of the predicted path (after now) under the finger: { t, x, y } in screen px, or null. */
+  pathHit(x, y) {
+    const p = this.pred;
+    if (!p) return null;
+    let best = null, bd = 18 * V.U;
+    for (let i = 0; i < p.times.length; i++) {
+      if (p.times[i] < this.tMin + 0.05) continue;
+      const [sx, sy] = toScreen(this.cam, p.pts[2 * i], p.pts[2 * i + 1]);
+      const d = Math.hypot(sx - x, sy - y);
+      if (d < bd) { bd = d; best = { t: p.times[i], x: sx, y: sy }; }
+    }
+    return best;
+  }
+
+  tapMap(x, y, hit) {
     if (!this.pred) return;
     let best = null, bd = 26 * V.U;
     for (const m of this.pred.marks) {
@@ -207,6 +226,7 @@ export class Planner {
       if (d < bd) { bd = d; best = m.n; }
     }
     if (best) { this.sel = best; this.tau = Math.max(best.t, this.tMin); return; }
+    if (hit) { this.tau = hit.t; return; } // tap on the trajectory: preview that moment
     // tap on the target's ground: choose the landing site (snaps to a nearby pad)
     const w = this.g.world, k = w.target, b = w.bodies[k];
     const st = w.states(this.tau, new Float64Array(w.bodies.length * 4));
@@ -239,6 +259,17 @@ export class Planner {
       cam.s = Math.exp(Math.log(cam.s) + (Math.log(this.camTarget.s) - Math.log(cam.s)) * k);
     }
     this.mapHandlers(lay);
+    // long press on the trajectory: new maneuver at that point
+    let press = null;
+    if (this.ptrs.size === 1) {
+      const q = [...this.ptrs.values()][0];
+      if (q.hit && !q.used && Math.hypot(q.x - q.x0, q.y - q.y0) < 8) {
+        const k = (performance.now() - q.t0) / 550;
+        if (k >= 1) { q.used = true; this.addNode(q.hit.t); this.onNodeAdded && this.onNodeAdded(); }
+        else if (k > 0.15) press = { x: q.hit.x, y: q.hit.y, k: (k - 0.15) / 0.85 };
+      }
+    }
+    this.flash = Math.max(0, (this.flash || 0) - dt * 2);
 
     // ---- map
     c.strokeStyle = '#fff'; c.fillStyle = '#fff';
@@ -268,6 +299,30 @@ export class Planner {
       c.stroke();
       text(`${idx}`, x - 10, y - 8, 10, 'right', sel ? 1 : 0.7);
       c.globalAlpha = 1;
+      if (sel) {
+        // reference direction (vertical or velocity), the thrust arrow and the angle between them
+        const ref = m.heading - m.n.angle, R = 64 * U;
+        c.setLineDash([4 * U, 4 * U]); c.globalAlpha = 0.55; c.lineWidth = 1.2;
+        c.beginPath(); c.moveTo(x, y); c.lineTo(x + Math.cos(ref) * R, y + Math.sin(ref) * R); c.stroke();
+        c.setLineDash([]);
+        text(m.n.frame === 'prograde' ? 'VITESSE' : 'VERTICALE', x + Math.cos(ref) * (R + 12 * U), y + Math.sin(ref) * (R + 12 * U), 8, 'center', 0.6, 'middle');
+        if (Math.abs(m.n.angle) > 0.02) {
+          c.beginPath(); c.arc(x, y, 24 * U, ref, m.heading, m.n.angle < 0); c.stroke();
+        }
+        c.globalAlpha = 1; c.lineWidth = 2.4;
+        const ax2 = x + Math.cos(m.heading) * R, ay2 = y + Math.sin(m.heading) * R, hw = 10 * U;
+        c.beginPath(); c.moveTo(x, y); c.lineTo(ax2, ay2);
+        c.moveTo(ax2, ay2); c.lineTo(ax2 - Math.cos(m.heading - 0.45) * hw, ay2 - Math.sin(m.heading - 0.45) * hw);
+        c.moveTo(ax2, ay2); c.lineTo(ax2 - Math.cos(m.heading + 0.45) * hw, ay2 - Math.sin(m.heading + 0.45) * hw);
+        c.stroke(); c.lineWidth = 1.3;
+        const deg = Math.round(m.n.angle / DEG);
+        text(`POUSSEE ${deg > 0 ? '+' : ''}${deg}°  ΔV ${m.n.dv.toFixed(1)}`, ax2 + Math.cos(m.heading) * 14 * U, ay2 + Math.sin(m.heading) * 14 * U + 4 * U, 9, 'center', 0.95);
+      }
+    }
+    if (press) {
+      c.lineWidth = 2;
+      c.beginPath(); c.arc(press.x, press.y, 16 * U, -Math.PI / 2, -Math.PI / 2 + TAU * press.k); c.stroke();
+      text('+ MANOEUVRE', press.x, press.y - 22 * U, 9, 'center', 0.9);
     }
     // ship at the preview time
     {
@@ -290,6 +345,13 @@ export class Planner {
       const gap = e && e.k === w.target ? siteGap(w, e.th) : null;
       text(`SITE: ${this.siteName()}${gap == null ? '' : Math.abs(gap) < 5 ? ' — DANS LE MILLE' : ` — ECART ${Math.abs(gap).toFixed(0)} U`}`,
         lay.map.x + 14 * U, 66 * U, 9, 'left', gap != null && Math.abs(gap) < 5 ? 1 : 0.7);
+      const noNode = !pendingNodes(g.plan).length;
+      const hasPath = p.times.length > 4;
+      const hint = noNode ? (hasPath ? 'AJOUTER UNE MANOEUVRE : PLACEZ LE CURSEUR ▼ PUIS + AJOUT, OU APPUI LONG SUR LA TRAJECTOIRE'
+        : 'PREMIERE MANOEUVRE (DECOLLAGE) : PLACEZ LE CURSEUR ▼ A L\'HEURE VOULUE PUIS + AJOUT')
+        : 'APPUI LONG SUR LA TRAJECTOIRE = NOUVELLE MANOEUVRE  •  TOUCHER LA TRAJECTOIRE = APERCU A CET INSTANT';
+      const hl = wrap(hint, lay.map.w - 28 * U, 8);
+      hl.forEach((l, i) => text(l, lay.map.x + 14 * U, lay.tl.y - 34 * U - (hl.length - i) * 11 * U, 8, 'left', noNode ? 0.55 + 0.35 * Math.sin(time * 4) : 0.45));
       text('TOUCHEZ LE SOL DE LA CIBLE POUR CHOISIR LE SITE', lay.map.x + 14 * U, lay.tl.y - 34 * U, 8, 'left', 0.4);
     }
     // view buttons
@@ -407,7 +469,7 @@ export class Planner {
       y += rowH + 8 * U;
     }
     const hb = (w - 12 * U) / 3;
-    button('+ AJOUT', x, y, hb, rowH, () => this.addNode(), { size: 8 });
+    button('+ AJOUT', x, y, hb, rowH, () => this.addNode(), { size: 8, active: !nodes.length && Math.sin(time * 5) > 0 || this.flash > 0.5 });
     button('SUPPR.', x + hb + 6 * U, y, hb, rowH, () => this.deleteNode(), { size: 8, alpha: n ? 1 : 0.4 });
     if (this.search) {
       const k = this.searchProgress || 0;

@@ -114,7 +114,7 @@ export function drawTuto(P, lay, time) {
   text(`TUTO ${st.i + 1}/${STEPS.length} — ${step.title}`, x + 12 * U, y + 20 * U, 11, 'left', 1);
   lines.forEach((l, i) => text(l, x + 12 * U, y + 40 * U + i * 12 * U, 9, 'left', 0.9));
   const by = y + h - 30 * U, bh = 22 * U;
-  if (ok) text('✓ BRAVO', x + 12 * U, by + bh / 2 + 1, 10, 'left', 0.6 + 0.4 * pulse, 'middle');
+  if (ok) text('BRAVO !', x + 12 * U, by + bh / 2 + 1, 10, 'left', 0.6 + 0.4 * pulse, 'middle');
   const last = st.i === STEPS.length - 1;
   button(last ? 'TERMINER' : 'SUIVANT ►', x + w - 112 * U, by, 100 * U, bh, () => next(P), { size: 9, active: ok || !step.done || last });
   if (!last) button('PASSER LE TUTO', x + w - 226 * U, by, 106 * U, bh, () => end(P), { size: 8 });

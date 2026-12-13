@@ -200,6 +200,10 @@ addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------- flight simulation
+/** Marks a plan step as finished, remembering where and when (shown greyed in the planner). */
+function finishNode(n, status = 'done') {
+  n.status = status; n.doneX = game.ship.x; n.doneY = game.ship.y; n.doneT = game.t;
+}
 function currentNode(g) { return g.plan.find((n) => n.status === 'pending' || n.status === 'active') || null; }
 
 function sasHeading(g, st) {
@@ -293,8 +297,8 @@ function updateFlight(dt) {
     if (cur.status === 'pending' && g.warp > 1 && left < 3 + g.warp * 0.8 && left > -1) { g.warp = 1; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} IMMINENTE`); }
     const sec = Math.ceil(left);
     if (cur.status === 'pending' && sec <= 3 && sec >= 0 && sec !== g.lastBeep) { g.lastBeep = sec; sfx.countdown(sec === 0); }
-    if (cur.status === 'pending' && left < -12) { cur.status = 'missed'; toast('MANOEUVRE MANQUEE — REPLANIFIEZ (PLAN)', 3.5); fx.glitch = 0.3; }
-    if (cur.status === 'active' && g.t > cur.t + cur.dv / THRUST_ACC + 20) cur.status = 'done';
+    if (cur.status === 'pending' && left < -12) { finishNode(cur, 'missed'); toast('MANOEUVRE MANQUEE — REPLANIFIEZ (PLAN)', 3.5); fx.glitch = 0.3; }
+    if (cur.status === 'active' && g.t > cur.t + cur.dv / THRUST_ACC + 20) finishNode(cur);
   }
   if (g.auto && g.autoPhase === 'land') g.warp = 1;
   if (g.warp > 1 && s.landed < 0) {
@@ -320,7 +324,7 @@ function updateFlight(dt) {
         const stA = w.states(g.t, g.st);
         if (cur.frame == null) Object.assign(cur, nodeFrame(w, stA, s));
         if (brakeDone(stA, s, cur)) {
-          cur.status = 'done'; sfx.nodeDone(); toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} : ARRET RELATIF ATTEINT`);
+          finishNode(cur); sfx.nodeDone(); toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} : ARRET RELATIF ATTEINT`);
           continue;
         }
         const target = frameDir(stA, s, cur.frame, cur.ref) + cur.angle;
@@ -346,12 +350,12 @@ function updateFlight(dt) {
       cur.status = 'active';
       cur.dvDone = (cur.dvDone || 0) + dv;
       if (cur.dvDone >= cur.dv - (S.autoCut || g.auto ? 0.01 : 0.3)) {
-        cur.status = 'done'; sfx.nodeDone();
+        finishNode(cur); sfx.nodeDone();
         if (g.auto) toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} EXECUTEE`);
         else if (S.autoCut) { throttle = 0; g.cutUntilRelease = true; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
         else toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPEZ LES GAZ`);
       } else if (!g.auto && S.autoCut && brakeDone(w.states(g.t + h, g.st), s, cur)) {
-        cur.status = 'done'; sfx.nodeDone(); throttle = 0; g.cutUntilRelease = true;
+        finishNode(cur); sfx.nodeDone(); throttle = 0; g.cutUntilRelease = true;
         toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} : ARRET RELATIF — COUPURE AUTO`);
       }
     }

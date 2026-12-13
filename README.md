@@ -28,6 +28,9 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
    - **frise** : les losanges ◆ sont les manœuvres (les glisser change leur heure), le curseur ▮
      sous la ligne est l'aperçu (le glisser montre un autre instant) ;
    - **réglages** : `«` `»` font de grands pas (5 s, 5 ΔV, 15°), `−` `+` et le curseur sont fins ;
+   - **en vol**, le plan indique l'état de chaque étape (FAITE, A VENIR — DANS 12 S, POUSSEE EN
+     COURS) et ce que fait le module maintenant (« MOTEUR COUPE — VOL BALISTIQUE ») : les valeurs
+     d'une étape ne s'appliquent que pendant sa poussée. Les étapes passées sont grisées ;
    - **freinage** : une manœuvre à ≈180° (rétrograde) s'arrête d'elle-même quand le module est
      immobile par rapport à l'astre, pour ne jamais repartir en arrière ;
    - **ajouter une manœuvre** : placez le curseur ▼ de la frise à l'heure voulue puis `+ AJOUT`, ou

@@ -10,6 +10,7 @@ import { terrainR } from './physics.js';
 import { drawTuto, startTuto } from './tuto.js';
 
 const DEG = Math.PI / 180;
+const isPending = (n) => n.status === 'pending' || n.status === 'active';
 
 export class Planner {
   /** game: { world, ship, t, plan, L, fuel, used }  — inFlight: editing during the mission. */
@@ -144,7 +145,7 @@ export class Planner {
   // ---------------------------------------------------------------- editing
   nodeIndex() { return pendingNodes(this.g.plan).indexOf(this.sel); }
   selectRel(d) {
-    const list = pendingNodes(this.g.plan).sort((a, b) => a.t - b.t);
+    const list = [...this.g.plan].sort((a, b) => a.t - b.t);
     if (!list.length) return;
     const i = list.indexOf(this.sel);
     this.sel = list[(i + d + list.length) % list.length];
@@ -158,12 +159,23 @@ export class Planner {
     this.sel = n; this.dirty = true;
   }
   deleteNode() {
-    if (!this.sel) return;
+    if (!this.sel || !isPending(this.sel)) return;
     const i = this.g.plan.indexOf(this.sel);
     if (i >= 0) this.g.plan.splice(i, 1);
     this.sel = pendingNodes(this.g.plan)[0] || null; this.dirty = true;
   }
-  edit(fn) { if (this.sel) { fn(this.sel); this.dirty = true; } }
+  edit(fn) { if (this.sel && isPending(this.sel)) { fn(this.sel); this.dirty = true; } }
+
+  /** What a step is doing right now, in words: done / missed / burning / in N s / planned at T+. */
+  nodeStatus(n) {
+    const g = this.g;
+    if (n.status === 'done') return { txt: `FAITE — ΔV DEPENSE ${(n.dvDone || n.dv).toFixed(1)}`, past: true };
+    if (n.status === 'missed') return { txt: 'MANQUEE — NON EXECUTEE', past: true };
+    if (n.status === 'active') return { txt: `POUSSEE EN COURS — RESTE ΔV ${dvLeft(n).toFixed(1)}`, now: true };
+    if (!this.inFlight) return { txt: `PREVUE A T+${fmtT(n.t)} — MOTEUR COUPE AVANT ET APRES` };
+    const left = n.t - g.t;
+    return { txt: left > 0 ? `A VENIR — DANS ${left.toFixed(left < 10 ? 1 : 0)} S` : 'IMMINENTE' };
+  }
 
   // ---------------------------------------------------------------- input on the map
   mapHandlers(lay) {
@@ -288,6 +300,17 @@ export class Planner {
       drawSite(cam, w, st[4 * w.target], st[4 * w.target + 1], time, w.bodies[w.target].r * cam.s > 4);
     }
     const endMsg = drawPathEnd(cam, p, w, this.tau);
+    // steps already flown (in flight): greyed, where they happened
+    for (const n of g.plan) {
+      if (isPending(n) || n.doneX == null) continue;
+      const [x, y] = toScreen(cam, n.doneX, n.doneY), sel = n === this.sel;
+      c.globalAlpha = sel ? 0.75 : 0.35; c.lineWidth = 1;
+      c.setLineDash([2, 3]);
+      c.beginPath(); c.moveTo(x, y - 5); c.lineTo(x + 5, y); c.lineTo(x, y + 5); c.lineTo(x - 5, y); c.closePath(); c.stroke();
+      c.setLineDash([]);
+      text(`${g.plan.indexOf(n) + 1}${n.status === 'done' ? ' FAITE' : ' MANQUEE'}`, x + 8, y - 8, 9, 'left', sel ? 0.8 : 0.45);
+      c.globalAlpha = 1;
+    }
     // burn nodes: diamond + thrust arrow
     for (const m of p.marks) {
       const [x, y] = toScreen(cam, m.x, m.y);
@@ -359,6 +382,16 @@ export class Planner {
       const hl = wrap(hint, lay.map.w - 28 * U, 8);
       if (!this.tuto) hl.forEach((l, i) => text(l, lay.map.x + 14 * U, lay.tl.y - 48 * U - (hl.length - i) * 11 * U, 8, 'left', noNode ? 0.55 + 0.35 * Math.sin(time * 4) : 0.45));
       text('TOUCHEZ LE SOL DE LA CIBLE POUR CHOISIR LE SITE', lay.map.x + 14 * U, lay.tl.y - 48 * U, 8, 'left', 0.4);
+      if (this.inFlight) {
+        // what the ship is doing now: the plan's values only apply during the burns
+        const act = g.plan.find((n) => n.status === 'active');
+        const nxt = g.plan.filter((n) => n.status === 'pending').sort((a, b) => a.t - b.t)[0];
+        const now = act ? `MAINTENANT : POUSSEE ${g.plan.indexOf(act) + 1} EN COURS`
+          : g.ship.landed >= 0 ? 'MAINTENANT : POSE, MOTEUR COUPE' : 'MAINTENANT : MOTEUR COUPE — VOL BALISTIQUE (AUCUN ΔV DEPENSE)';
+        const then = !act && nxt ? `  •  ETAPE ${g.plan.indexOf(nxt) + 1} DANS ${Math.max(0, nxt.t - g.t).toFixed(0)} S` : '';
+        const sl = wrap(now + then, lay.map.w - 28 * U, 9), sy = lay.tl.y - 48 * U - (this.tuto ? 0 : hl.length + 1) * 11 * U - 6 * U;
+        sl.forEach((l, i) => text(l, lay.map.x + 14 * U, sy - (sl.length - 1 - i) * 12 * U, 9, 'left', act ? 0.7 + 0.3 * Math.sin(time * 8) : 0.95));
+      }
     }
     // view buttons
     const bw = 58 * U, bh = 26 * U, bx = lay.map.x + lay.map.w - 4 * (bw + 6 * U) - 8 * U;
@@ -400,6 +433,15 @@ export class Planner {
     }
     // legend: two kinds of handles
     text('◆ MANOEUVRE : GLISSER = CHANGER SON HEURE      ▮ CURSEUR D\'APERCU : GLISSER = VOIR UN AUTRE INSTANT', tl.x, tl.y - 31 * U, 7, 'left', 0.55);
+    // steps already flown: small greyed marks
+    for (const n of g.plan) {
+      if (isPending(n)) continue;
+      const x = X(n.t), y = tl.y - 13 * U, sel = n === this.sel;
+      c.globalAlpha = sel ? 0.8 : 0.35; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(x, y - 4 * U); c.lineTo(x + 4 * U, y); c.lineTo(x, y + 4 * U); c.lineTo(x - 4 * U, y); c.closePath(); c.stroke();
+      text(`${g.plan.indexOf(n) + 1}${n.status === 'done' ? ' OK' : ' X'}`, x, y - 7 * U, 7, 'center', sel ? 0.8 : 0.45);
+      c.globalAlpha = 1;
+    }
     // nodes: diamonds in the upper lane, burn duration on the line
     const nodes = pendingNodes(g.plan);
     for (const n of nodes) {
@@ -457,7 +499,7 @@ export class Planner {
     const x = pa.x + 12 * U, w = pa.w - 24 * U;
     let y = pa.y + 22 * U;
     const total = this.dvPlan + (isFinite(this.landCost) ? this.landCost : 0);
-    text(`ΔV PLAN ${this.dvPlan.toFixed(0)}`, x, y, 11, 'left');
+    text(this.inFlight ? `ΔV A VENIR ${this.dvPlan.toFixed(0)}` : `ΔV PLAN ${this.dvPlan.toFixed(0)}`, x, y, 11, 'left');
     text(`RESERVOIR ${Math.max(0, g.fuel - g.used).toFixed(0)}`, x + w, y, 9, 'right', 0.7);
     y += 15 * U;
     text(isFinite(this.landCost) ? `+ POSE ≈${this.landCost.toFixed(0)} = ${total.toFixed(0)}` : '+ POSE ? CIBLE MANQUEE', x, y, 9, 'left', isFinite(this.landCost) ? 0.8 : 0.5 + 0.4 * Math.sin(time * 6));
@@ -473,8 +515,20 @@ export class Planner {
     button('◄', x, y, rowH * 1.3, rowH, () => this.selectRel(-1), { size: 11 });
     button('►', x + w - rowH * 1.3, y, rowH * 1.3, rowH, () => this.selectRel(1), { size: 11 });
     text(n ? `MANOEUVRE ${g.plan.indexOf(n) + 1}/${g.plan.length}` : 'AUCUNE MANOEUVRE', x + w / 2, y + rowH / 2 + 1, 10, 'center', 1, 'middle');
-    y += rowH + 22 * U;
     if (n) {
+      const ns = this.nodeStatus(n);
+      text(ns.txt, x + w / 2, y + rowH + 10 * U, 8, 'center', ns.now ? 0.7 + 0.3 * Math.sin(time * 8) : ns.past ? 0.5 : 0.8);
+      y += 12 * U;
+    }
+    y += rowH + 22 * U;
+    if (n && !isPending(n)) {
+      // a step already flown: its values, read-only
+      const deg = Math.round(n.angle / DEG);
+      text(`HEURE  T+${fmtT(n.t)}`, x, y + 4 * U, 10, 'left', 0.45);
+      text(`ΔV PREVU ${n.dv.toFixed(1)}   ANGLE ${deg > 0 ? '+' : ''}${deg}°`, x, y + 20 * U, 10, 'left', 0.45);
+      text('ETAPE TERMINEE : SES VALEURS NE S\'APPLIQUENT PLUS', x, y + 38 * U, 8, 'left', 0.4);
+      y += 56 * U;
+    } else if (n) {
       const tmax = this.timelineMax();
       if (zf < 0.9) text(`REGLAGE FIN ×${(1 / zf).toFixed(0)} (ZOOM)`, x + w / 2, y - 6 * U, 8, 'center', 0.6);
       jog('HEURE', `T+${fmtT(n.t)}.${String(Math.floor((n.t % 1) * 100)).padStart(2, '0')}`, x, y, w, rowH, n.t / tmax,
@@ -499,7 +553,7 @@ export class Planner {
     const hb = (w - 12 * U) / 3;
     this.rects.add = { x, y, w: hb, h: rowH };
     button('+ AJOUT', x, y, hb, rowH, () => this.addNode(), { size: 8, active: !nodes.length && Math.sin(time * 5) > 0 || this.flash > 0.5 });
-    button('SUPPR.', x + hb + 6 * U, y, hb, rowH, () => this.deleteNode(), { size: 8, alpha: n ? 1 : 0.4 });
+    button('SUPPR.', x + hb + 6 * U, y, hb, rowH, () => this.deleteNode(), { size: 8, alpha: n && isPending(n) ? 1 : 0.4 });
     if (this.search) {
       const k = this.searchProgress || 0;
       const bx = x + 2 * (hb + 6 * U);

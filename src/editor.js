@@ -7,12 +7,13 @@ import {
   drawSystem, drawPath, drawFlybys, drawPathEnd, drawShip, shipPx, drawSite, siteGap,
 } from './gfx.js';
 import { terrainR } from './physics.js';
+import { drawTuto, startTuto } from './tuto.js';
 
 const DEG = Math.PI / 180;
 
 export class Planner {
   /** game: { world, ship, t, plan, L, fuel, used }  — inFlight: editing during the mission. */
-  constructor(game, { inFlight, onLaunch, onMenu, onAutoChange, onSearchDone, onNodeAdded }) {
+  constructor(game, { inFlight, onLaunch, onMenu, onAutoChange, onSearchDone, onNodeAdded, tuto, onTutoDone, onTutoStep }) {
     this.g = game;
     this.inFlight = inFlight;
     this.onLaunch = onLaunch;
@@ -20,13 +21,18 @@ export class Planner {
     this.onAutoChange = onAutoChange;
     this.onSearchDone = onSearchDone;
     this.onNodeAdded = onNodeAdded;
+    this.onTutoDone = onTutoDone;
+    this.onTutoStep = onTutoStep;
+    this.rects = {};
+    this.tuto = null;
     this.tau = game.t;
     this.cam = makeCam();
     this.dirty = true;
     this.pred = null;
     this.ptrs = new Map();
     this.camFit = 'all';
-    if (!inFlight && game.plan.length === 0) this.addDefaultLaunch();
+    if (tuto) startTuto(this); // the tutorial has the player create the first step
+    else if (!inFlight && game.plan.length === 0) this.addDefaultLaunch();
     this.sel = pendingNodes(game.plan)[0] || null;
     this.recompute();
     this.fit('all', true);
@@ -351,8 +357,8 @@ export class Planner {
         : 'PREMIERE MANOEUVRE (DECOLLAGE) : PLACEZ LE CURSEUR ▼ A L\'HEURE VOULUE PUIS + AJOUT')
         : 'APPUI LONG SUR LA TRAJECTOIRE = NOUVELLE MANOEUVRE  •  TOUCHER LA TRAJECTOIRE = APERCU A CET INSTANT';
       const hl = wrap(hint, lay.map.w - 28 * U, 8);
-      hl.forEach((l, i) => text(l, lay.map.x + 14 * U, lay.tl.y - 34 * U - (hl.length - i) * 11 * U, 8, 'left', noNode ? 0.55 + 0.35 * Math.sin(time * 4) : 0.45));
-      text('TOUCHEZ LE SOL DE LA CIBLE POUR CHOISIR LE SITE', lay.map.x + 14 * U, lay.tl.y - 34 * U, 8, 'left', 0.4);
+      if (!this.tuto) hl.forEach((l, i) => text(l, lay.map.x + 14 * U, lay.tl.y - 48 * U - (hl.length - i) * 11 * U, 8, 'left', noNode ? 0.55 + 0.35 * Math.sin(time * 4) : 0.45));
+      text('TOUCHEZ LE SOL DE LA CIBLE POUR CHOISIR LE SITE', lay.map.x + 14 * U, lay.tl.y - 48 * U, 8, 'left', 0.4);
     }
     // view buttons
     const bw = 58 * U, bh = 26 * U, bx = lay.map.x + lay.map.w - 4 * (bw + 6 * U) - 8 * U;
@@ -361,8 +367,11 @@ export class Planner {
     button('ORIGINE', bx + bw + 6 * U, 10 * U, bw, bh, () => this.fit('start'), { size: 9 });
     button('CIBLE', bx + 2 * (bw + 6 * U), 10 * U, bw, bh, () => this.fit('target'), { size: 9 });
 
+    button('?', lay.map.x + lay.map.w - 36 * U, 10 * U + bh + 6 * U, 28 * U, bh, () => (this.tuto ? (this.tuto = null) : startTuto(this)), { size: 11, active: !!this.tuto });
+
     this.drawTimeline(lay.tl, time);
     this.drawPanel(lay.panel, time);
+    drawTuto(this, lay, time);
   }
 
   drawTimeline(tl, time) {
@@ -370,7 +379,7 @@ export class Planner {
     const tmax = this.timelineMax();
     const X = (t) => tl.x + clamp(t / tmax, 0, 1) * tl.w;
     const T = (x) => clamp((x - tl.x) / tl.w, 0, 1) * tmax;
-    c.globalAlpha = 0.85; c.fillStyle = '#000'; c.fillRect(tl.x - 8 * U, tl.y - 26 * U, tl.w + 16 * U, 50 * U); c.globalAlpha = 1; c.fillStyle = '#fff';
+    c.globalAlpha = 0.85; c.fillStyle = '#000'; c.fillRect(tl.x - 8 * U, tl.y - 40 * U, tl.w + 16 * U, 64 * U); c.globalAlpha = 1; c.fillStyle = '#fff';
     c.lineWidth = 1.2;
     c.beginPath(); c.moveTo(tl.x, tl.y); c.lineTo(tl.x + tl.w, tl.y); c.stroke();
     for (let t = 0; t <= tmax; t += 10) {
@@ -387,32 +396,48 @@ export class Planner {
     if (arr != null) {
       const x = X(arr);
       c.beginPath(); c.arc(x, tl.y, 4, 0, TAU); c.stroke();
-      text('ARRIVEE', x, tl.y - 8 * U, 8, 'center', 0.7);
+      text('ARRIVEE', x, tl.y - 21 * U, 8, 'center', 0.7);
     }
-    // nodes
+    // legend: two kinds of handles
+    text('◆ MANOEUVRE : GLISSER = CHANGER SON HEURE      ▮ CURSEUR D\'APERCU : GLISSER = VOIR UN AUTRE INSTANT', tl.x, tl.y - 31 * U, 7, 'left', 0.55);
+    // nodes: diamonds in the upper lane, burn duration on the line
     const nodes = pendingNodes(g.plan);
     for (const n of nodes) {
-      const x = X(n.t), sel = n === this.sel, y = tl.y - 6 * U;
-      c.globalAlpha = sel ? 1 : 0.7; c.lineWidth = sel ? 2 : 1.3;
-      c.beginPath(); c.moveTo(x, y + 5 * U); c.lineTo(x - 5 * U, y - 4 * U); c.lineTo(x + 5 * U, y - 4 * U); c.closePath(); c.stroke();
+      const x = X(n.t), sel = n === this.sel, y = tl.y - 13 * U, z = (sel ? 7 : 6) * U;
+      c.globalAlpha = sel ? 1 : 0.75; c.lineWidth = sel ? 2 : 1.3;
+      c.beginPath(); c.moveTo(x, y - z); c.lineTo(x + z, y); c.lineTo(x, y + z); c.lineTo(x - z, y); c.closePath();
+      if (sel) { c.fill(); c.stroke(); } else c.stroke();
+      c.beginPath(); c.moveTo(x, y + z); c.lineTo(x, tl.y); c.stroke();
       const dur = dvLeft(n) / THRUST_ACC;
       c.fillRect(x, tl.y - 1.5, Math.max(2, X(n.t + dur) - x), 3);
-      text(`${g.plan.indexOf(n) + 1}`, x, y - 7 * U, 9, 'center', sel ? 1 : 0.7);
+      const lbl = `${g.plan.indexOf(n) + 1}`;
+      if (sel) { c.fillStyle = '#000'; text(lbl, x, y + 3 * U, 8, 'center', 1); c.fillStyle = '#fff'; c.globalAlpha = 1; text('◄ ►', x, y - z - 3 * U, 7, 'center', 0.6 + 0.3 * Math.sin(time * 5)); }
+      else text(lbl, x, y + 3 * U, 8, 'center', 0.8);
       c.globalAlpha = 1;
     }
-    // preview cursor
+    // preview cursor: full-height line with a handle under the time line
     const xc = X(this.tau);
     c.lineWidth = 1.5;
-    c.beginPath(); c.moveTo(xc, tl.y - 16 * U); c.lineTo(xc, tl.y + 8 * U); c.stroke();
-    c.beginPath(); c.moveTo(xc - 5 * U, tl.y - 20 * U); c.lineTo(xc + 5 * U, tl.y - 20 * U); c.lineTo(xc, tl.y - 15 * U); c.closePath(); c.fill();
+    c.setLineDash([3 * U, 3 * U]); c.globalAlpha = 0.8;
+    c.beginPath(); c.moveTo(xc, tl.y - 22 * U); c.lineTo(xc, tl.y + 4 * U); c.stroke();
+    c.setLineDash([]); c.globalAlpha = 1;
+    {
+      const hw = 40 * U, hh = 15 * U, hx = clamp(xc - hw / 2, tl.x - 8 * U, tl.x + tl.w + 8 * U - hw), hy = tl.y + 5 * U;
+      c.fillStyle = '#000'; c.fillRect(hx, hy, hw, hh); c.fillStyle = '#fff';
+      c.lineWidth = 1.6; c.strokeRect(hx, hy, hw, hh);
+      c.globalAlpha = 0.35; c.fillRect(hx, hy, hw, hh); c.globalAlpha = 1;
+      text(fmtT(this.tau), hx + hw / 2, hy + hh / 2 + 1, 8, 'center', 1, 'middle');
+      text('◄', hx - 6 * U, hy + hh / 2 + 1, 8, 'center', 0.5, 'middle');
+      text('►', hx + hw + 6 * U, hy + hh / 2 + 1, 8, 'center', 0.5, 'middle');
+    }
     // interaction
     let drag = null, lastX = 0;
     widget({
-      x: tl.x - 8 * U, y: tl.y - 26 * U, w: tl.w + 16 * U, h: 50 * U,
+      x: tl.x - 8 * U, y: tl.y - 24 * U, w: tl.w + 16 * U, h: 48 * U,
       down: (pt) => {
         lastX = pt.x;
         drag = null;
-        for (const n of nodes) if (Math.abs(X(n.t) - pt.x) < 12 * U && pt.y < tl.y + 2 * U) { drag = n; this.sel = n; break; }
+        for (const n of nodes) if (Math.abs(X(n.t) - pt.x) < 13 * U && pt.y < tl.y + 2 * U) { drag = n; this.sel = n; break; }
         if (!drag) this.tau = Math.max(0, T(pt.x));
         else this.tau = Math.max(drag.t, this.tMin);
       },
@@ -453,15 +478,18 @@ export class Planner {
       const tmax = this.timelineMax();
       if (zf < 0.9) text(`REGLAGE FIN ×${(1 / zf).toFixed(0)} (ZOOM)`, x + w / 2, y - 6 * U, 8, 'center', 0.6);
       jog('HEURE', `T+${fmtT(n.t)}.${String(Math.floor((n.t % 1) * 100)).padStart(2, '0')}`, x, y, w, rowH, n.t / tmax,
-        (d) => this.edit((q) => { q.t = clamp(Math.round((q.t + d) * 1000) / 1000, this.tMin, tmax); this.tau = q.t; }), 0.08 * zf, 0.5 * zf);
+        (d) => this.edit((q) => { q.t = clamp(Math.round((q.t + d) * 1000) / 1000, this.tMin, tmax); this.tau = q.t; }), 0.08 * zf, 0.5 * zf, { step: 5 });
+      this.rects.time = { x, y: y - 16 * U, w, h: rowH + 16 * U };
       y += rowH + 22 * U;
       jog('ΔV', `${n.dv.toFixed(zf < 0.3 ? 2 : 1)}  ${(n.dv / THRUST_ACC).toFixed(2)}S`, x, y, w, rowH, n.dv / g.fuel,
-        (d) => this.edit((q) => { q.dv = clamp(Math.round((q.dv + d) * 1000) / 1000, Math.max(0, q.dvDone || 0), g.fuel); }), 0.12 * zf, 1 * zf);
+        (d) => this.edit((q) => { q.dv = clamp(Math.round((q.dv + d) * 1000) / 1000, Math.max(0, q.dvDone || 0), g.fuel); }), 0.12 * zf, 1 * zf, { step: 5 });
+      this.rects.dv = { x, y: y - 16 * U, w, h: rowH + 16 * U };
       y += rowH + 22 * U;
       const deg = (n.angle / DEG).toFixed(zf < 0.3 ? 2 : zf < 0.9 ? 1 : 0);
       const ref = n.frame === 'prograde' ? 'PROGRADE' : 'VERTICALE';
       jog(`ANGLE / ${ref}`, `${+deg > 0 ? '+' : ''}${deg}°`, x, y, w, rowH, (n.angle + Math.PI) / TAU,
-        (d) => this.edit((q) => { let a = q.angle + d * DEG; a = ((a + Math.PI) % TAU + TAU) % TAU - Math.PI; q.angle = Math.round(a / DEG * 100) / 100 * DEG; }), 0.6 * zf, 5 * zf);
+        (d) => this.edit((q) => { let a = q.angle + d * DEG; a = ((a + Math.PI) % TAU + TAU) % TAU - Math.PI; q.angle = Math.round(a / DEG * 100) / 100 * DEG; }), 0.6 * zf, 5 * zf, { step: 15 });
+      this.rects.angle = { x, y: y - 16 * U, w, h: rowH * 1.85 + 22 * U };
       y += rowH + 6 * U;
       const qb = (w - 18 * U) / 4;
       [[0, '0°'], [-90, '-90°'], [90, '+90°'], [180, '180°']].forEach(([a, l], i) =>
@@ -469,6 +497,7 @@ export class Planner {
       y += rowH + 8 * U;
     }
     const hb = (w - 12 * U) / 3;
+    this.rects.add = { x, y, w: hb, h: rowH };
     button('+ AJOUT', x, y, hb, rowH, () => this.addNode(), { size: 8, active: !nodes.length && Math.sin(time * 5) > 0 || this.flash > 0.5 });
     button('SUPPR.', x + hb + 6 * U, y, hb, rowH, () => this.deleteNode(), { size: 8, alpha: n ? 1 : 0.4 });
     if (this.search) {
@@ -484,6 +513,7 @@ export class Planner {
     button(label, x, y, w, rowH, () => this.onAutoChange && this.onAutoChange(nextMode), { size: 8, active: g.auto });
     // bottom: launch / menu
     const bh = 34 * U, by = pa.y + pa.h - bh - 12 * U;
+    this.rects.launch = { x, y: by, w: w * 0.64, h: bh };
     button(this.inFlight ? 'REPRENDRE ▶' : 'LANCER ▶', x, by, w * 0.64, bh, () => this.onLaunch(this.pred), { size: 13 });
     button(this.inFlight ? 'RETOUR' : 'ANNULER', x + w * 0.68, by, w * 0.32, bh, () => this.onMenu(), { size: 10 });
   }

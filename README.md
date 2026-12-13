@@ -23,6 +23,13 @@ puis ouvrir `http://localhost:8080`. Sur mobile, « Ajouter à l'écran d'accuei
      seront à cet instant, le module aussi (sur la trajectoire prévue) ;
    - chaque **manœuvre** est horodatée (T+), avec un ΔV et un angle. Au sol l'angle se mesure depuis
      la verticale, en vol depuis le prograde (sens de la vitesse par rapport à l'astre dominant) ;
+   - **tuto** : à la première mission, un tutoriel guidé explique les étapes (décollage, puis
+     l'étape d'approche qui freine avant la cible). Le bouton `?` du plan le rejoue ;
+   - **frise** : les losanges ◆ sont les manœuvres (les glisser change leur heure), le curseur ▮
+     sous la ligne est l'aperçu (le glisser montre un autre instant) ;
+   - **réglages** : `«` `»` font de grands pas (5 s, 5 ΔV, 15°), `−` `+` et le curseur sont fins ;
+   - **freinage** : une manœuvre à ≈180° (rétrograde) s'arrête d'elle-même quand le module est
+     immobile par rapport à l'astre, pour ne jamais repartir en arrière ;
    - **ajouter une manœuvre** : placez le curseur ▼ de la frise à l'heure voulue puis `+ AJOUT`, ou
      faites un **appui long sur la trajectoire** à l'endroit voulu (un anneau se remplit). Toucher
      la trajectoire déplace simplement l'aperçu à cet instant. La manœuvre sélectionnée affiche sa

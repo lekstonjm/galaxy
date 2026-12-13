@@ -30,6 +30,16 @@ export function frameDir(st, s, frame, ref) {
   return Math.atan2(s.vy - st[o + 3], s.vx - st[o + 2]);
 }
 
+/**
+ * A braking step (≈180° from the velocity) ends by itself once the relative speed is ~0:
+ * pushing further would reverse the motion and "retro" would then point the other way.
+ */
+export function brakeDone(st, s, n) {
+  if (n.frame !== 'prograde' || Math.abs(wrapPi(n.angle - Math.PI)) > 0.6) return false;
+  const o = 4 * n.ref;
+  return Math.hypot(s.vx - st[o + 2], s.vy - st[o + 3]) < 1.2;
+}
+
 export const pendingNodes = (plan) => plan.filter((n) => n.status === 'pending' || n.status === 'active');
 export const dvLeft = (n) => Math.max(0, n.dv - (n.dvDone || 0));
 
@@ -86,6 +96,11 @@ export function simulatePlan(world, s0, t0, nodes, opts = {}) {
     if (burn) h = Math.min(h, 1 / 60, burn.end - t);
     else if (bi < sched.length) h = Math.min(h, Math.max(1e-4, sched[bi].start - t));
     let thr = 0;
+    if (burn && brakeDone(world.states(t, world.st1), s, burn.n)) {
+      const m = marks[marks.length - 1]; m.ex = s.x; m.ey = s.y; m.te = t;
+      burn = null; bi++;
+      continue;
+    }
     if (burn) {
       const st = world.states(t, world.st1);
       // attitude follows the burn direction at the hold-mode turn rate (same as in flight)

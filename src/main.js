@@ -3,7 +3,7 @@ import { LEVELS } from './levels.js';
 import { Input } from './input.js';
 import { CRT } from './crt.js';
 import { Sfx } from './audio.js';
-import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft, landingCost, searchPlan } from './plan.js';
+import { simulatePlan, nodeFrame, frameDir, dominantBody, pathAt, dvLeft, landingCost, searchPlan, brakeDone } from './plan.js';
 import { Planner } from './editor.js';
 import { landingControl } from './autoland.js';
 import {
@@ -107,6 +107,9 @@ function openPlanner(inFlight) {
     inFlight,
     onSearchDone: () => sfx.chatter(0.7),
     onNodeAdded: () => { sfx.select(); fx.glitch = Math.max(fx.glitch, 0.15); },
+    tuto: !inFlight && game.li === 0 && !save.tutoDone,
+    onTutoDone: () => { save.tutoDone = true; persist(); sfx.chatter(0.5); },
+    onTutoStep: () => { sfx.transition(); },
     onAutoChange: (mode) => { S.pilotMode = mode; persist(); game.auto = mode !== 'manual'; game.autoFull = mode === 'full'; game.autoThr = 0; },
     onLaunch: (pred) => {
       game.planPred = pred;
@@ -316,6 +319,10 @@ function updateFlight(dt) {
         thr = 1;
         const stA = w.states(g.t, g.st);
         if (cur.frame == null) Object.assign(cur, nodeFrame(w, stA, s));
+        if (brakeDone(stA, s, cur)) {
+          cur.status = 'done'; sfx.nodeDone(); toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} : ARRET RELATIF ATTEINT`);
+          continue;
+        }
         const target = frameDir(stA, s, cur.frame, cur.ref) + cur.angle;
         const mt = TURN_RATE * 1.2 * h;
         s.heading += clamp(wrapPi(target - s.heading), -mt, mt);
@@ -343,6 +350,9 @@ function updateFlight(dt) {
         if (g.auto) toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} EXECUTEE`);
         else if (S.autoCut) { throttle = 0; g.cutUntilRelease = true; toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPURE AUTO`); }
         else toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} OK — COUPEZ LES GAZ`);
+      } else if (!g.auto && S.autoCut && brakeDone(w.states(g.t + h, g.st), s, cur)) {
+        cur.status = 'done'; sfx.nodeDone(); throttle = 0; g.cutUntilRelease = true;
+        toast(`MANOEUVRE ${g.plan.indexOf(cur) + 1} : ARRET RELATIF — COUPURE AUTO`);
       }
     }
     g.t += h; gdt -= h;

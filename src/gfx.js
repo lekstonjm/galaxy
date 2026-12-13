@@ -104,11 +104,19 @@ export function panel(x, y, w, h, alpha = 0.9) {
  * Jog slider: drag left/right to change the value by `perPx` per pixel (fine control),
  * plus −/+ buttons stepping by `step`.
  */
-export function jog(label, valueStr, x, y, w, h, frac, onDelta, perPx, step) {
+export function jog(label, valueStr, x, y, w, h, frac, onDelta, perPx, step, big) {
   const c = V.ctx, U = V.U;
   const bw = h;
   text(label, x, y - 4 * U, 9, 'left', 0.7);
   text(valueStr, x + w, y - 4 * U, 11, 'right', 1);
+  // optional coarse buttons (« ») outside the fine ones (− +)
+  if (big) {
+    const bb = h * 1.15;
+    button('«', x, y, bb, h, () => onDelta(-big.step), { size: 13 });
+    button('»', x + w - bb, y, bb, h, () => onDelta(big.step), { size: 13 });
+    if (big.label) text(big.label, x + w / 2, y + h + 9 * U, 7, 'center', 0.4);
+    x += bb + 4 * U; w -= 2 * (bb + 4 * U);
+  }
   button('−', x, y, bw, h, () => onDelta(-step), { size: 14 });
   button('+', x + w - bw, y, bw, h, () => onDelta(step), { size: 14 });
   const tx = x + bw + 6 * U, tw = w - 2 * bw - 12 * U;
